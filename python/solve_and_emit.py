@@ -9,12 +9,27 @@ from __future__ import annotations
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sys
 
 COMPONENTIAL_FIELDS = ("fat", "moisture", "protein", "salt")
-VALID_ROLES = {"skeletal_meat", "water_ice", "binder_spi", "salt", "seasoning"}
+VALID_ROLES = {"skeletal_meat", "poultry_meat", "water_ice", "binder_spi", "salt", "seasoning"}
 VALID_PROTEIN_GROUPS = {"group1", "group2", "none"}
+
+
+def parse_decimal(raw: str | None) -> Decimal:
+    """Parse a CSV number exactly (RT-08). Floats are never used: `0.20000000000000001`
+    stays distinct from `0.20`. Rejects blanks, junk, NaN and +/-Infinity."""
+    if raw is None or not raw.strip():
+        raise ValueError("missing value")
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"not a number: {raw!r}") from exc
+    if not value.is_finite():
+        raise ValueError(f"non-finite value: {raw!r}")
+    return value
 
 
 def validate_csv(csv_path: Path) -> list[dict[str, str]]:
@@ -29,25 +44,40 @@ def validate_csv(csv_path: Path) -> list[dict[str, str]]:
         raise ValueError(f"Ingredient CSV is empty: {csv_path}")
 
     errors: list[str] = []
+    seen: dict[str, int] = {}
+    zero, one = Decimal(0), Decimal(1)
     for idx, row in enumerate(rows, start=2):
-        name = row.get("ingredient", f"<row {idx}>")
-        role = row.get("role", "").strip()
+        name = (row.get("ingredient") or "").strip()
+        if not name:
+            errors.append(f"Row {idx}: missing ingredient name")
+        elif name in seen:
+            errors.append(f"Row {idx} ({name}): duplicate ingredient name (first on row {seen[name]})")
+        else:
+            seen[name] = idx
+        role = (row.get("role") or "").strip()
         if role not in VALID_ROLES:
             errors.append(f"Row {idx} ({name}): invalid role={role!r}")
-        pgroup = row.get("protein_group", "").strip()
+        pgroup = (row.get("protein_group") or "").strip()
         if pgroup not in VALID_PROTEIN_GROUPS:
             errors.append(f"Row {idx} ({name}): invalid protein_group={pgroup!r}")
-        cost = float(row["cost_per_kg"])
-        if cost < 0:
-            errors.append(f"Row {idx} ({name}): negative cost_per_kg={cost}")
+        try:
+            cost = parse_decimal(row.get("cost_per_kg"))
+            if cost < zero:
+                errors.append(f"Row {idx} ({name}): negative cost_per_kg={cost}")
+        except ValueError as exc:
+            errors.append(f"Row {idx} ({name}) cost_per_kg: {exc}")
         for field in COMPONENTIAL_FIELDS:
-            lo = float(row[f"{field}_min"])
-            nom = float(row[f"{field}_nom"])
-            hi = float(row[f"{field}_max"])
-            if not (0.0 <= lo <= nom <= hi <= 1.0):
+            try:
+                lo = parse_decimal(row.get(f"{field}_min"))
+                nom = parse_decimal(row.get(f"{field}_nom"))
+                hi = parse_decimal(row.get(f"{field}_max"))
+            except ValueError as exc:
+                errors.append(f"Row {idx} ({name}) {field}: {exc}")
+                continue
+            if not (zero <= lo <= nom <= hi <= one):
                 errors.append(
                     f"Row {idx} ({name}) {field}: invalid bounds "
-                    f"[{lo}, {nom}, {hi}]"
+                    f"[{lo}, {nom}, {hi}] (need 0 <= min <= nom <= max <= 1)"
                 )
 
     if errors:
@@ -80,7 +110,7 @@ def main() -> int:
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
-    print(f"Validated {len(rows)} ingredient rows in {args.csv} (all min <= nom <= max).")
+    print(f"Validated {len(rows)} ingredient rows in {args.csv} (exact Decimal, 0 <= min <= nom <= max <= 1).")
 
     if args.validate_csv:
         return 0
