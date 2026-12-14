@@ -1,0 +1,6 @@
+name = "robust_formulation"
+version = "0.1.0"
+defaultTargets = ["RobustFormulation"]
+
+[[lean_lib]]
+name = "RobustFormulation"
