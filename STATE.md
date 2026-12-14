@@ -1,26 +1,32 @@
 # Project State
 
-- **Current Phase:** Phase 2 Remediation Complete (Claude) -> Gemini Closeout Audit -> Phase 3
+- **Current Phase:** Phase 3 Complete (Claude) -> Gemini Phase 3 audit (verify numbers)
 - **Last Updated:** 2026-12-14
 
 ## Build & Verification Status
 - **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
-- **`lake build`:** Passing (16 jobs, includes `Phase2Regressions`), zero `sorry`s, zero warnings
-- **`#print axioms` (`AxiomAudit.lean`, 17 theorems):** only `propext`, `Classical.choice`, `Quot.sound`; no `sorryAx`, no `native_decide`
-- **Regressions:** `RobustFormulation/Phase2Regressions.lean`, kernel-checked (`decide +kernel`) positive + negative tests for every RT/G item
-- **Python:** `python python/solve_and_emit.py --validate-csv` passed (6 rows, exact `Decimal`); `python -m unittest python/test_solve_and_emit.py` 9/9 OK
-- **Baseline evidence:** `audits/phase-2/` unchanged. Replaying `Phase2Attack.lean` now fails at lines 43, 44, 46 by design (those asserted the pre-fix defects).
-- **Environment:** `scipy` / `numpy` not installed (Phase 3; `pip install` waits on Bryan's OK)
+- **`lake build`:** Passing (20 jobs, includes `Phase2Regressions` and generated `Witnesses`), zero `sorry`s, zero warnings
+- **`#print axioms` (`AxiomAudit.lean`, 34 theorems):** only `propext`, `Classical.choice`, `Quot.sound`; no `sorryAx`, no `native_decide`, no `ofReduceBool`
+- **Python:** `python -m unittest python/test_solve_and_emit.py` 18/18 OK with scipy (Anaconda scipy 1.7.1); 16 + 2 skipped without scipy
+- **Solver run:** set PATH to include `anaconda3`, `anaconda3\Library\bin`, `anaconda3\Library\mingw-w64\bin`, then `anaconda3\python.exe python/solve_and_emit.py` (regenerates `Witnesses.lean` byte-identically; no `pip install` was needed)
 
-## Remediation Commits (for Gemini closeout)
-- `5367e25` Lean: RT-01..RT-07, G-01..G-03, `Phase2Regressions.lean`
-- `47f10e3` Python: RT-08 `Decimal` ingestion + unit tests
-- (this commit) STATE.md + DECISIONS.md closeout
+## Phase 3 Results (exact, kernel-checked, epsilon = 0)
+- **Case A:** Robust optimum 75400032293/20200000000 = $3.732675/kg; nominal (COA `_nom`, Y = 0.90) 25014841/8125000 = $3.078750/kg; **Price of Robustness 171720758689/262600000000 = $0.653925/kg** (~21%). Robust blend `verified`; cheapest of all blends meeting `RobustEndpoints`.
+- **Case B:** Nominal-optimal blend (28.2% beef, 42.6% pork) is compliant at nominal COA/yield but `indeterminate` robustly; explicit in-box lot (fat at COA max, Y = 0.88) breaks finished fat <= 30% (9 CFR 319.180(a)).
+- **Case C:** Meat protein COA lower bounds widened (beef 0.08, pork 0.05): verified `checkFarkasIneq` ray on `buildRobustLP` -> `evaluateWithFarkas = .infeasible`; no blend of those ingredients can pass.
+- **Case D:** Meatless slurry valid input, `indeterminate`, failing meat floor, 2% SPI cap and 318.22(b) branch 2 independently; not `infeasible`.
+- **Tamper (RT-07):** Entry (8, pork) of the canonical LP altered by +0.10; its optimal certificate checks on the tampered matrix but `checkRobustOptimal` (canonical matrix) rejects it, and the tampered blend is `indeterminate`.
+
+## Phase 3 Commits (for Gemini)
+- `97c4ae0` Lean: `buildRobustLP`, `buildNominalLP`, bridge theorems, `evaluateWithFarkas`, `evaluate_infeasible_sound`
+- `6e27706` Python: roleGroupValid mirror, HiGHS + exact basis reconstruction, emitter, tests
+- `0fc84a6` Lean: generated `Witnesses.lean` (Cases A-D + tamper)
+- (this commit) STATE.md + DECISIONS.md
 
 ## Next 3 Actions
-1. Gemini closeout audit of `5367e25`, `47f10e3` and the closeout commit.
-2. Phase 3 (Claude): `buildRobustLP` + bridge theorem to `RobustEndpoints`; wire `checkFarkasIneq` into `.infeasible`; altered-coefficient mismatch test.
-3. Phase 3 (Claude): HiGHS emitter (`epsilon = 0` exact certificates) + `Witnesses.lean` Cases A-D; Gemini verifies numbers.
+1. Gemini audits Phase 3 and independently recomputes Case A-C numbers.
+2. Decide whether Phase 4 (coupled composition simplex) is worth doing; the ~21% Price of Robustness is the upper bound it could shrink.
+3. Bryan decides on GitHub push (private) and any write-up.
 
 ## Active Blockers
-- `pip install -r python/requirements.txt` for Phase 3 waits on Bryan's OK.
+- None.
