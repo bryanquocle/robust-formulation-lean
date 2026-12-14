@@ -1,7 +1,7 @@
-ingredient,fat_nom,fat_min,fat_max,moisture_nom,moisture_min,moisture_max,protein_nom,protein_min,protein_max,salt_nom,salt_min,salt_max,cost_per_kg,notes
-beef_80_20,0.20,0.18,0.22,0.62,0.60,0.64,0.17,0.16,0.18,0.00,0.00,0.00,6.20,80/20 beef trim (+/-2% COA variance)
-pork_50_50,0.50,0.47,0.53,0.39,0.36,0.42,0.10,0.09,0.11,0.00,0.00,0.00,2.60,50/50 pork trim (+/-3% COA variance)
-water_ice,0.00,0.00,0.00,1.00,1.00,1.00,0.00,0.00,0.00,0.00,0.00,0.00,0.01,Process water/ice
-soy_protein_isolate,0.01,0.005,0.015,0.05,0.04,0.06,0.90,0.88,0.92,0.01,0.005,0.015,4.80,SPI 90% functional binder
-salt,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,1.00,0.995,1.00,0.30,Food-grade NaCl
-seasoning_cure,0.02,0.01,0.03,0.06,0.04,0.08,0.08,0.06,0.10,0.10,0.08,0.12,8.50,Spice and cure blend
+ingredient,role,protein_group,fat_nom,fat_min,fat_max,moisture_nom,moisture_min,moisture_max,protein_nom,protein_min,protein_max,salt_nom,salt_min,salt_max,cost_per_kg,notes
+beef_80_20,skeletal_meat,group1,0.20,0.18,0.22,0.62,0.60,0.64,0.17,0.16,0.18,0.00,0.00,0.00,6.20,80/20 beef trim (+/-2% COA variance)
+pork_50_50,skeletal_meat,group1,0.50,0.47,0.53,0.39,0.36,0.42,0.10,0.09,0.11,0.00,0.00,0.00,2.60,50/50 pork trim (+/-3% COA variance)
+water_ice,water_ice,none,0.00,0.00,0.00,1.00,1.00,1.00,0.00,0.00,0.00,0.00,0.00,0.00,0.01,Process water/ice
+soy_protein_isolate,binder_spi,group2,0.01,0.005,0.015,0.05,0.04,0.06,0.90,0.88,0.92,0.01,0.005,0.015,4.80,SPI 90% functional binder (capped at 2% finished per 9 CFR 424.21(c))
+salt,salt,none,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,1.00,0.995,1.00,0.30,Food-grade NaCl
+seasoning_cure,seasoning,group2,0.02,0.01,0.03,0.06,0.04,0.08,0.08,0.06,0.10,0.10,0.08,0.12,8.50,Spice and cure blend

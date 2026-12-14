@@ -13,6 +13,8 @@ from pathlib import Path
 import sys
 
 COMPONENTIAL_FIELDS = ("fat", "moisture", "protein", "salt")
+VALID_ROLES = {"skeletal_meat", "water_ice", "binder_spi", "salt", "seasoning"}
+VALID_PROTEIN_GROUPS = {"group1", "group2", "none"}
 
 
 def validate_csv(csv_path: Path) -> list[dict[str, str]]:
@@ -29,6 +31,12 @@ def validate_csv(csv_path: Path) -> list[dict[str, str]]:
     errors: list[str] = []
     for idx, row in enumerate(rows, start=2):
         name = row.get("ingredient", f"<row {idx}>")
+        role = row.get("role", "").strip()
+        if role not in VALID_ROLES:
+            errors.append(f"Row {idx} ({name}): invalid role={role!r}")
+        pgroup = row.get("protein_group", "").strip()
+        if pgroup not in VALID_PROTEIN_GROUPS:
+            errors.append(f"Row {idx} ({name}): invalid protein_group={pgroup!r}")
         cost = float(row["cost_per_kg"])
         if cost < 0:
             errors.append(f"Row {idx} ({name}): negative cost_per_kg={cost}")
