@@ -46,7 +46,8 @@ structure IngredientBox where
   costPerKg : Rat
   deriving Repr
 
-/-- Statutory and formulation constraints derived from 9 CFR 319.180, 318.22(b), and 424.21(c). -/
+/-- Constraints: regulatory (9 CFR 319.180(a) fat and fat + added water, 318.22(b) added water,
+    424.21(c) SPI) plus house product specs (protein, salt, seasoning, skeletal-meat floor). -/
 structure FSISLimits where
   cookYield : Interval
   maxFat : Rat
@@ -60,17 +61,17 @@ structure FSISLimits where
   minSkeletalMeat : Rat
   deriving Repr
 
-/-- Default cooked-sausage limits under 9 CFR 319.180, 318.22(b), and 424.21(c). -/
+/-- Default cooked-sausage limits. Regulatory vs house-spec source noted per field. -/
 def defaultFSISLimits : FSISLimits :=
   { cookYield := { lo := 22 / 25, hi := 23 / 25 }  -- [0.88, 0.92]
-    maxFat := 3 / 10                               -- 30%
-    maxFatPlusAddedWater := 2 / 5                  -- 40%
-    minProtein := 3 / 25                           -- 12%
-    minSalt := 9 / 500                             -- 1.8%
-    maxSalt := 11 / 500                            -- 2.2%
-    seasoningTarget := 3 / 200                     -- 1.5%
+    maxFat := 3 / 10                               -- 30% (9 CFR 319.180(a))
+    maxFatPlusAddedWater := 2 / 5                  -- 40% (9 CFR 319.180(a))
+    minProtein := 3 / 25                           -- 12% (house spec)
+    minSalt := 9 / 500                             -- 1.8% (house spec)
+    maxSalt := 11 / 500                            -- 2.2% (house spec)
+    seasoningTarget := 3 / 200                     -- 1.5% (house spec)
     maxFinishedSPI := 1 / 50                       -- 2.0% (9 CFR 424.21(c))
     group2Allowance := 1 / 100                     -- 1.0% (9 CFR 318.22(b))
-    minSkeletalMeat := 13 / 20 }                   -- 65% raw skeletal meat floor
+    minSkeletalMeat := 13 / 20 }                   -- 65% raw skeletal meat floor (house spec; 319.180(a) sets no %)
 
 end RobustFormulation

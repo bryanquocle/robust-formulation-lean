@@ -18,17 +18,19 @@ For raw ingredient blend vector $x \in \mathbb{Q}^n$:
 
 ## 2. Regulatory & Identity Constraints (Hardened)
 
-1. **Skeletal Meat Identity Floor (`9 CFR 319.180`):**
+Source check (2026-12-14, eCFR Title 9 current to 2026-12-10): constraints 2, 3, 4 are regulatory; constraints 1 and 5 are **house product specs**, not regulation. See `DECISIONS.md`.
+
+1. **Skeletal Meat Identity Floor (house spec):** `9 CFR 319.180(a)` requires the product to be prepared from raw skeletal muscle meat (poultry capped at 15% of total ingredients excluding water) but sets no numeric meat minimum; the 0.65 floor is a design choice that encodes that identity requirement.
    $$\sum_{j \in \text{skeletalMeat}} x_j \ge 0.65 \quad (\text{raw batch basis})$$
-2. **Isolated Soy Protein (SPI) Finished-Product Cap (`9 CFR 424.21(c)` / `319.140`):**
+2. **Isolated Soy Protein (SPI) Cap (`9 CFR 424.21(c)`, binders table: isolated soy protein, sausage as provided for in Part 319, "2 percent"):** The table does not state the basis (formulation vs. finished product); capping raw SPI at $0.02\,\underline{Y}$ satisfies both readings.
    $$\sum_{j \in \text{binderSPI}} x_j \le 0.02\,\underline{Y}$$
-3. **Finished Fat Ceiling (`9 CFR 319.180`):**
+3. **Finished Fat Ceiling (`9 CFR 319.180(a)`, not more than 30 percent fat):**
    $$F_{\text{raw}} \le 0.30\,\underline{Y}$$
-4. **Finished Fat + Added Water Ceiling (`9 CFR 319.180` + `9 CFR 318.22(b)`):**
+4. **Finished Fat + Added Water Ceiling (`9 CFR 319.180(a)`, no more than 40 percent fat + added water; added water per `9 CFR 318.22(b)`, footnote: AW = TW − (TP − (P − 1.0))·4):** The $\max(0, \cdot)$ is our interpretation for $P_2 < 1\%$; it gives a smaller indigenous-water credit than the literal formula, so it is conservative.
    With $\text{AW} = W_{\text{fin}} - 4\big(P_{\text{fin}} - \max(0, P_{2,\text{fin}} - 0.01)\big)$, clearing $Y > 0$ yields two exact linear inequalities (both tightest at highest yield $\overline{Y}$, and both required simultaneously so compliance holds regardless of which $\max$ branch is active):
    - **Branch 1 ($P_{2,\text{fin}} \le 0.01$):** $F_{\text{raw}} + W_{\text{raw}} - 4 P_{\text{raw}} \le 1 - 0.60\,\overline{Y}$
    - **Branch 2 ($P_{2,\text{fin}} \ge 0.01$):** $F_{\text{raw}} + W_{\text{raw}} - 4 P_{1,\text{raw}} \le 1 - 0.56\,\overline{Y}$
-5. **Finished Protein Floor, Salt Band & Seasoning Target:**
+5. **Finished Protein Floor, Salt Band & Seasoning Target (house product spec, not regulatory):**
    - Protein floor: $P_{\text{raw}} \ge 0.12\,\overline{Y}$
    - Salt band: $0.018\,\overline{Y} \le S_{\text{raw}} \le 0.022\,\underline{Y}$
    - Seasoning/cure target: $x_{\text{seasoning\_cure}} = 0.015$
@@ -56,7 +58,7 @@ Every evaluation returns `verified | infeasible | indeterminate | invalid`:
 - **Case A (Passing Robust Witness):** Legally compliant meat sausage passing across full COA box & yield $[0.88, 0.92]$, reporting exact Price of Robustness.
 - **Case B (Nominal-Passes / Robust-Fails Counterexample):** Nominal blend looks legal, rejected by Lean with an explicit adversarial COA/yield realization.
 - **Case C (Farkas Robustly Infeasible Witness):** Over-wide COA variance triggers a verified Farkas infeasibility ray.
-- **Case D (Regulatory Loophole Regression Test):** Meatless soy–water slurry (`0% beef, 0% pork, 76.8% water, 20% SPI, 1.7% salt, 1.5% seasoning`) must be **rejected** independently by skeletal-meat floor, `9 CFR 424.21(c)` 2% SPI cap, and `9 CFR 318.22(b)` Group 2 added-water formula.
+- **Case D (Regulatory Loophole Regression Test):** Meatless soy–water slurry (`0% beef, 0% pork, 76.8% water, 20% SPI, 1.7% salt, 1.5% seasoning`) must be **rejected** independently by the house skeletal-meat floor (encoding the `9 CFR 319.180(a)` identity requirement), `9 CFR 424.21(c)` 2% SPI cap, and `9 CFR 318.22(b)` Group 2 added-water formula.
 
 ---
 
@@ -64,7 +66,7 @@ Every evaluation returns `verified | infeasible | indeterminate | invalid`:
 
 | Layer | Axiomatized / Assumed | Mechanically Proved in Lean 4 |
 | --- | --- | --- |
-| Regulatory spec | `9 CFR 319.180`, `318.22(b)`, `424.21(c)` numerical limits & $0.65$ skeletal-meat identity floor | Universal satisfaction across all $A \in [\underline{A}, \overline{A}]$ and $Y \in [\underline{Y}, \overline{Y}]$ |
+| Regulatory spec | `9 CFR 319.180(a)` fat and fat + added water limits, `318.22(b)` added-water formula, `424.21(c)` 2% SPI cap; house specs: $0.65$ skeletal-meat floor, protein floor, salt band, seasoning target | Universal satisfaction across all $A \in [\underline{A}, \overline{A}]$ and $Y \in [\underline{Y}, \overline{Y}]$ |
 | Cook physics | Moisture-only smokehouse cook shrink ($\Delta W_{\text{cook}} = 1 - Y$) with zero fat/protein/salt drip loss | Exact linear yield reduction and two-branch `max` soundness |
 | Physical inputs | Supplier COA intervals $[\underline{A}_{ij}, \overline{A}_{ij}]$, `IngredientRole`, `ProteinGroup`, homogeneity | Interval soundness, weak duality, Farkas infeasibility |
 | Solver | External LP solver (SciPy/HiGHS) produces candidate $(x^*, y^*)$ | Checker rejects floating-point drift, loophole blends, or invalid certificates |

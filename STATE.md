@@ -18,5 +18,8 @@
 2. Implement and prove `WeakDuality` and `Farkas` soundness theorems in `RobustFormulation/Certificates.lean`.
 3. Implement computable `checkRobust` and `checkRobust_sound` in `RobustFormulation/Checker.lean`, audit with `RobustFormulation/AxiomAudit.lean`, and include Case D (meatless soy-water rejection) in Phase 3.
 
+## Citation Audit (2026-12-14, Claude)
+- SPEC citations checked against eCFR: 30% fat, 40% fat + added water (319.180(a)), 318.22(b) formula, 424.21(c) 2% SPI are regulatory; 65% meat floor, protein, salt, seasoning are house specs. Values unchanged. See DECISIONS.md.
+
 ## Active Blockers
 - None.
