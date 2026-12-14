@@ -1,25 +1,25 @@
 # Project State
 
-- **Current Phase:** Phase 1 Complete (Spec Hardened after ChatGPT Audit) -> Ready for Phase 2 (Claude)
+- **Current Phase:** Phase 2 Complete (Claude) -> Gemini audit of Phase 2, then Phase 3 (Claude)
 - **Last Updated:** 2026-12-14
 
 ## Build & Verification Status
 - **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
-- **`lake build`:** Passing (`Build completed successfully (14 jobs).`, zero `sorry`s)
-- **`#print axioms`:** `'RobustFormulation.checkIntervalValid_sound' does not depend on any axioms`
-- **CSV Check:** `python python/solve_and_emit.py --validate-csv` passed (6 rows, roles & protein groups valid)
-- **Environment:**
-  - `git` installed (`2.36.1`)
-  - `lean` / `lake` `v4.36.0` installed locally
-  - `python` 3.10.4 installed (`scipy` / `numpy` not yet installed; run `pip install -r python/requirements.txt` before Phase 3)
+- **`lake build`:** Passing (14 jobs), zero `sorry`s, zero warnings
+- **`#print axioms` (`AxiomAudit.lean`, 12 theorems):** only `propext`, `Classical.choice`, `Quot.sound`; no `sorryAx`, no `native_decide`
+- **CSV Check:** `python python/solve_and_emit.py --validate-csv` passed (6 rows)
+- **Environment:** `scipy` / `numpy` not installed yet (needed for Phase 3; run `pip install -r python/requirements.txt` only with Bryan's OK)
 
-## Next 3 Actions (Phase 2 — Claude)
-1. Implement and prove `BoxRobust` universal endpoint theorems across COA box $A$ and cook yield $Y \in [\underline{Y}, \overline{Y}]$, covering both `9 CFR 318.22(b)` added-water branches, in `RobustFormulation/BoxRobust.lean`.
-2. Implement and prove `WeakDuality` and `Farkas` soundness theorems in `RobustFormulation/Certificates.lean`.
-3. Implement computable `checkRobust` and `checkRobust_sound` in `RobustFormulation/Checker.lean`, audit with `RobustFormulation/AxiomAudit.lean`, and include Case D (meatless soy-water rejection) in Phase 3.
+## Phase 2 Deliverables
+- `BoxRobust.lean`: `Compliant` (finished-product form, moisture-only shrink, 318.22(b) `max` branch), `RobustEndpoints`, `boxRobust`
+- `Certificates.lean`: `weakDuality`, `epsOptimal`, `farkas` (equality form), `PrimalDualCert`, `FarkasCert`
+- `Checker.lean`: yield guard `0 < Y_lo ≤ Y_hi ≤ 1` (`checkYieldGuard_sound`), `checkValid`, `checkRobust_sound`, `checkPrimalDual_sound`, `checkFarkas_sound`, `evaluate` (`invalid | verified | indeterminate`) with soundness
+- Smoke test (scratch, not committed): plausible 55% beef / 15% pork blend -> `verified`; Case D -> rejected by meat floor, SPI cap and branch 2 independently; yield hi 1.10 -> `invalid`
 
-## Citation Audit (2026-12-14, Claude)
-- SPEC citations checked against eCFR: 30% fat, 40% fat + added water (319.180(a)), 318.22(b) formula, 424.21(c) 2% SPI are regulatory; 65% meat floor, protein, salt, seasoning are house specs. Values unchanged. See DECISIONS.md.
+## Next 3 Actions
+1. Gemini audits Phase 2 (`git diff HEAD~1`): statement of `Compliant` vs SPEC §1-2, branch constants, guard placement.
+2. Phase 3 (Claude): `Witnesses.lean` Cases A-D, Python HiGHS emitter writing exact `Rat` certificates; wire Farkas into the `infeasible` verdict.
+3. Gemini verifies Phase 3 numbers (Price of Robustness, Case B counterexample).
 
 ## Active Blockers
-- None.
+- `pip install` for Phase 3 waits on Bryan's OK.

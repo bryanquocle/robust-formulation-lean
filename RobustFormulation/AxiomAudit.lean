@@ -1,4 +1,16 @@
 import RobustFormulation.Checker
 
--- Audit exported theorems to confirm zero `sorry`s and only standard Lean axioms.
+-- Audit exported theorems: zero `sorry`s (`sorryAx` must never appear) and only the
+-- standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`).
 #print axioms RobustFormulation.checkIntervalValid_sound
+#print axioms RobustFormulation.boxRobust
+#print axioms RobustFormulation.weakDuality
+#print axioms RobustFormulation.epsOptimal
+#print axioms RobustFormulation.farkas
+#print axioms RobustFormulation.checkYieldGuard_sound
+#print axioms RobustFormulation.checkRobust_sound
+#print axioms RobustFormulation.checkPrimalDual_sound
+#print axioms RobustFormulation.checkFarkas_sound
+#print axioms RobustFormulation.evaluate_verified_sound
+#print axioms RobustFormulation.evaluate_invalid_iff
+#print axioms RobustFormulation.defaultFSISLimits_yieldGuard
