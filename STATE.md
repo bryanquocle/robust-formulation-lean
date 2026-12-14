@@ -17,9 +17,13 @@
 - Smoke test (scratch, not committed): plausible 55% beef / 15% pork blend -> `verified`; Case D -> rejected by meat floor, SPI cap and branch 2 independently; yield hi 1.10 -> `invalid`
 
 ## Next 3 Actions
-1. Gemini audits Phase 2 (`git diff HEAD~1`): statement of `Compliant` vs SPEC §1-2, branch constants, guard placement.
+1. Gemini audits Phase 2 (`git show 435939c`): statement of `Compliant` vs SPEC §1-2, branch constants, guard placement.
 2. Phase 3 (Claude): `Witnesses.lean` Cases A-D, Python HiGHS emitter writing exact `Rat` certificates; wire Farkas into the `infeasible` verdict.
 3. Gemini verifies Phase 3 numbers (Price of Robustness, Case B counterexample).
 
+## Phase 2 audit
+- [Gemini review and Claude handoff](audits/phase-2/Phase2-Handoff.md) and [Lean regression witnesses](audits/phase-2/Phase2Attack.lean) replayed against clean 435939c.
+
 ## Active Blockers
+- RT-00. Local BoxRobust.lean contains Markdown. Preserve changes before recovery. The passing build above refers to 435939c.
 - `pip install` for Phase 3 waits on Bryan's OK.
