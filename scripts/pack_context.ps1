@@ -1,11 +1,41 @@
+[CmdletBinding(PositionalBinding = $false)]
 param(
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Files = @(),
+    [Parameter()]
     [switch]$NoClipboard,
+    [Parameter()]
     [string]$OutFile = "context_bundle.md"
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+$OutPath = if ([System.IO.Path]::IsPathRooted($OutFile)) {
+    $OutFile
+} else {
+    Join-Path $RepoRoot $OutFile
+}
+
+$OutExt = [System.IO.Path]::GetExtension($OutPath).ToLowerInvariant()
+$ProtectedExts = @(".lean", ".py", ".csv", ".toml", ".ps1")
+if ($ProtectedExts -contains $OutExt) {
+    throw "Refusing to overwrite protected source file extension '$OutExt': $OutPath. Pass -OutFile explicitly to a non-source markdown/text path."
+}
+
+$RelOut = $OutPath
+if ($OutPath.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $RelOut = $OutPath.Substring($RepoRoot.Length).TrimStart('\', '/')
+}
+Push-Location $RepoRoot
+try {
+    $Tracked = & git ls-files -- $RelOut
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($Tracked | Out-String))) {
+        throw "Refusing to overwrite Git-tracked file: $OutPath"
+    }
+} finally {
+    Pop-Location
+}
 
 $BaseFiles = @("SPEC.md", "STATE.md", "DECISIONS.md")
 $TargetFiles = New-Object System.Collections.Generic.List[string]
@@ -63,12 +93,6 @@ foreach ($RelPath in $TargetFiles) {
 }
 
 $BundleText = $Sb.ToString()
-$OutPath = if ([System.IO.Path]::IsPathRooted($OutFile)) {
-    $OutFile
-} else {
-    Join-Path $RepoRoot $OutFile
-}
-
 Set-Content -Path $OutPath -Value $BundleText -Encoding UTF8
 if (-not $NoClipboard) {
     Set-Clipboard -Value $BundleText
