@@ -1,29 +1,20 @@
 # Project State
 
-- **Current Phase:** Phase 2 Complete (Claude) -> Gemini audit of Phase 2, then Phase 3 (Claude)
+- **Current Phase:** Phase 2 Audit Dispositions Complete (Gemini) -> Claude Remediation Before Phase 3
 - **Last Updated:** 2026-12-14
 
 ## Build & Verification Status
 - **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
-- **`lake build`:** Passing (14 jobs), zero `sorry`s, zero warnings
-- **`#print axioms` (`AxiomAudit.lean`, 12 theorems):** only `propext`, `Classical.choice`, `Quot.sound`; no `sorryAx`, no `native_decide`
+- **`lake build` (`3179371`):** Passing (14 jobs), zero `sorry`s, standard axioms only
+- **Baseline Audit Replay:** `lake env lean audits/phase-2/Phase2Attack.lean` passed (exit 0) on `435939c`
+- **Tooling Fix (`RT-00`):** Overwritten `BoxRobust.lean` backed up outside repo; `BoxRobust.lean` recovered; `scripts/pack_context.ps1` hardened (`3179371`)
 - **CSV Check:** `python python/solve_and_emit.py --validate-csv` passed (6 rows)
-- **Environment:** `scipy` / `numpy` not installed yet (needed for Phase 3; run `pip install -r python/requirements.txt` only with Bryan's OK)
+- **Environment:** `scipy` / `numpy` not installed yet (`pip install -r python/requirements.txt` waits on Phase 3 + Bryan's OK)
 
-## Phase 2 Deliverables
-- `BoxRobust.lean`: `Compliant` (finished-product form, moisture-only shrink, 318.22(b) `max` branch), `RobustEndpoints`, `boxRobust`
-- `Certificates.lean`: `weakDuality`, `epsOptimal`, `farkas` (equality form), `PrimalDualCert`, `FarkasCert`
-- `Checker.lean`: yield guard `0 < Y_lo ≤ Y_hi ≤ 1` (`checkYieldGuard_sound`), `checkValid`, `checkRobust_sound`, `checkPrimalDual_sound`, `checkFarkas_sound`, `evaluate` (`invalid | verified | indeterminate`) with soundness
-- Smoke test (scratch, not committed): plausible 55% beef / 15% pork blend -> `verified`; Case D -> rejected by meat floor, SPI cap and branch 2 independently; yield hi 1.10 -> `invalid`
-
-## Next 3 Actions
-1. Gemini audits Phase 2 (`git show 435939c`): statement of `Compliant` vs SPEC §1-2, branch constants, guard placement.
-2. Phase 3 (Claude): `Witnesses.lean` Cases A-D, Python HiGHS emitter writing exact `Rat` certificates; wire Farkas into the `infeasible` verdict.
-3. Gemini verifies Phase 3 numbers (Price of Robustness, Case B counterexample).
-
-## Phase 2 audit
-- [Gemini review and Claude handoff](audits/phase-2/Phase2-Handoff.md) and [Lean regression witnesses](audits/phase-2/Phase2Attack.lean) replayed against clean 435939c.
+## Next 3 Actions (Claude — Remediation Before Phase 3)
+1. Implement `RT-01`–`RT-05`, `G-01`–`G-03`, `RT-06` (`0 ≤ epsilon`), and `RT-07` (vector lengths + `farkasIneq`) in Lean per `audits/phase-2/Gemini-Dispositions-and-Remediation-Handoff.md`.
+2. Add `RobustFormulation/Phase2Regressions.lean` (positive + negative tests; keep `audits/phase-2/Phase2Attack.lean` untouched) and fix `RT-08` (`Decimal` + `is_finite()`) in `python/solve_and_emit.py`.
+3. Run `lake build`, `AxiomAudit.lean`, regressions, and CSV tests; update `STATE.md` (`< 60` lines); commit and return commit IDs to Gemini.
 
 ## Active Blockers
-- RT-00. Local BoxRobust.lean contains Markdown. Preserve changes before recovery. The passing build above refers to 435939c.
-- `pip install` for Phase 3 waits on Bryan's OK.
+- `pip install` for Phase 3 waits on Phase 2 remediation closeout and Bryan's OK.
