@@ -221,29 +221,33 @@ theorem realSum_branch2 (b : Blend) (r : List Comp) :
 
 /-! ## Finished-product compliance -/
 
+/-- Finished added water per 9 CFR 318.22(b), from raw totals and cook yield `Y`:
+    `AW = W_fin - 4 (P_fin - max(0, P2_fin - g))`, with `W_fin = (W - (1 - Y))/Y`. -/
+def addedWater318 (W P P2 Y g : Rat) : Rat :=
+  let P2fin := P2 / Y
+  let excess := if P2fin ≤ g then 0 else P2fin - g
+  (W - (1 - Y)) / Y - 4 * (P / Y - excess)
+
 /-- Finished-product compliance for realization `r` at cook yield `Y` (SPEC.md §1–§2).
     Finished fractions use moisture-only cook shrink: `F/Y`, `(W - (1 - Y))/Y`, `P/Y`,
-    `P2/Y`, `S/Y`. Added water follows 9 CFR 318.22(b):
-    `AW = W_fin - 4 (P_fin - max(0, P2_fin - g))`, with `g = group2Allowance`. -/
+    `P2/Y`, `S/Y`. Added water follows 9 CFR 318.22(b) (`addedWater318`). The poultry cap is
+    9 CFR 319.180(a); `1 - Y ≤ W` is shrink coverage (`W_fin ≥ 0`, RT-04). -/
 def Compliant (lim : FSISLimits) (b : Blend) (r : List Comp) (Y : Rat) : Prop :=
   let F := realSum fatK b r
   let W := realSum moistureK b r
   let P := realSum proteinK b r
   let P2 := realSum group2ProteinK b r
   let S := realSum saltK b r
-  let g := lim.group2Allowance
-  let Pfin := P / Y
-  let P2fin := P2 / Y
-  let excess := if P2fin ≤ g then 0 else P2fin - g
-  let addedWater := (W - (1 - Y)) / Y - 4 * (Pfin - excess)
   WeightsNonneg b ∧ weightSum b = 1 ∧
   lim.minSkeletalMeat ≤ roleSum .skeletalMeat b ∧
+  roleSum .poultryMeat b ≤ lim.maxPoultryExclWater * (1 - roleSum .waterIce b) ∧
   roleSum .seasoning b = lim.seasoningTarget ∧
   roleSum .binderSPI b / Y ≤ lim.maxFinishedSPI ∧
   F / Y ≤ lim.maxFat ∧
-  F / Y + addedWater ≤ lim.maxFatPlusAddedWater ∧
-  lim.minProtein ≤ Pfin ∧
-  lim.minSalt ≤ S / Y ∧ S / Y ≤ lim.maxSalt
+  F / Y + addedWater318 W P P2 Y lim.group2Allowance ≤ lim.maxFatPlusAddedWater ∧
+  lim.minProtein ≤ P / Y ∧
+  lim.minSalt ≤ S / Y ∧ S / Y ≤ lim.maxSalt ∧
+  1 - Y ≤ W
 
 /-! ## Worst-case endpoint conditions -/
 
@@ -279,9 +283,12 @@ theorem AffineLower.at {v α β Y : Rat} {iv : Interval}
     branch 1 `F + W - 4P ≤ 1 + (L - 1)Y`, branch 2 `F + W - 4(P - P2) ≤ 1 + (L - 1 + 4g)Y`. -/
 structure RobustEndpoints (lim : FSISLimits) (b : Blend) : Prop where
   yieldPos : 0 < lim.cookYield.lo
+  yieldLeHi : lim.cookYield.lo ≤ lim.cookYield.hi
+  yieldHiLeOne : lim.cookYield.hi ≤ 1
   weightsNonneg : WeightsNonneg b
   weightSumOne : weightSum b = 1
   meat : lim.minSkeletalMeat ≤ roleSum .skeletalMeat b
+  poultry : roleSum .poultryMeat b ≤ lim.maxPoultryExclWater * (1 - roleSum .waterIce b)
   seasoning : roleSum .seasoning b = lim.seasoningTarget
   spi : AffineUpper (roleSum .binderSPI b) 0 lim.maxFinishedSPI lim.cookYield
   fat : AffineUpper (upperSum fatK b) 0 lim.maxFat lim.cookYield
@@ -291,6 +298,7 @@ structure RobustEndpoints (lim : FSISLimits) (b : Blend) : Prop where
   protein : AffineLower (lowerSum proteinK b) 0 lim.minProtein lim.cookYield
   saltLo : AffineLower (lowerSum saltK b) 0 lim.minSalt lim.cookYield
   saltHi : AffineUpper (upperSum saltK b) 0 lim.maxSalt lim.cookYield
+  shrink : AffineLower (lowerSum moistureK b) 1 (-1) lim.cookYield
 
 /-! ## Division helpers (core Lean has no `div_le_iff` for `Rat`) -/
 
@@ -326,6 +334,8 @@ theorem boxRobust {lim : FSISLimits} {b : Blend} (hE : RobustEndpoints lim b) :
   have hP := lowerSum_le_realSum proteinK b r hw hr
   have hSlo := lowerSum_le_realSum saltK b r hw hr
   have hShi := realSum_le_upperSum saltK b r hw hr
+  have hWlo := lowerSum_le_realSum moistureK b r hw hr
+  have eW := hE.shrink.at hY
   -- yield-interval endpoints bound the limit at this yield
   have eSPI := hE.spi.at hY
   have eF := hE.fat.at hY
@@ -337,7 +347,7 @@ theorem boxRobust {lim : FSISLimits} {b : Blend} (hE : RobustEndpoints lim b) :
   have lin1 := realSum_branch1 b r
   have lin2 := realSum_branch2 b r
   have hsplit := realSum_protein_split b r
-  simp only [Compliant]
+  simp only [Compliant, addedWater318]
   generalize realSum fatK b r = F at *
   generalize realSum moistureK b r = W at *
   generalize realSum proteinK b r = P at *
@@ -346,7 +356,7 @@ theorem boxRobust {lim : FSISLimits} {b : Blend} (hE : RobustEndpoints lim b) :
   generalize realSum saltK b r = S at *
   generalize realSum branch1K b r = B1 at *
   generalize realSum branch2K b r = B2 at *
-  refine ⟨hw, hE.weightSumOne, hE.meat, hE.seasoning, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨hw, hE.weightSumOne, hE.meat, hE.poultry, hE.seasoning, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact div_le_of_le_mul hYpos (by grind)
   · exact div_le_of_le_mul hYpos (by grind)
   · -- fat + added water, both 318.22(b) branches
@@ -364,5 +374,6 @@ theorem boxRobust {lim : FSISLimits} {b : Blend} (hE : RobustEndpoints lim b) :
   · exact le_div_of_mul_le hYpos (by grind)
   · exact le_div_of_mul_le hYpos (by grind)
   · exact div_le_of_le_mul hYpos (by grind)
+  · grind
 
 end RobustFormulation

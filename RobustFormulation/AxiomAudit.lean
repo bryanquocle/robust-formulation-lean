@@ -14,3 +14,9 @@ import RobustFormulation.Checker
 #print axioms RobustFormulation.evaluate_verified_sound
 #print axioms RobustFormulation.evaluate_invalid_iff
 #print axioms RobustFormulation.defaultFSISLimits_yieldGuard
+-- Phase 2 remediation (RT-03..RT-07, G-02)
+#print axioms RobustFormulation.farkasIneq
+#print axioms RobustFormulation.checkFarkasIneq_sound
+#print axioms RobustFormulation.checkFrozenFSISBenchmark_sound
+#print axioms RobustFormulation.evaluateFrozenFSISBenchmark_verified_sound
+#print axioms RobustFormulation.defaultFSISLimits_limitsValid

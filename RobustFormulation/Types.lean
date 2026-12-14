@@ -18,6 +18,7 @@ inductive ProteinGroup where
 /-- Functional identity role for regulatory caps and meat-content floors. -/
 inductive IngredientRole where
   | skeletalMeat
+  | poultryMeat
   | waterIce
   | binderSPI
   | salt
@@ -59,6 +60,7 @@ structure FSISLimits where
   maxFinishedSPI : Rat
   group2Allowance : Rat
   minSkeletalMeat : Rat
+  maxPoultryExclWater : Rat
   deriving Repr
 
 /-- Default cooked-sausage limits. Regulatory vs house-spec source noted per field. -/
@@ -72,6 +74,7 @@ def defaultFSISLimits : FSISLimits :=
     seasoningTarget := 3 / 200                     -- 1.5% (house spec)
     maxFinishedSPI := 1 / 50                       -- 2.0% (9 CFR 424.21(c))
     group2Allowance := 1 / 100                     -- 1.0% (9 CFR 318.22(b))
-    minSkeletalMeat := 13 / 20 }                   -- 65% raw skeletal meat floor (house spec; 319.180(a) sets no %)
+    minSkeletalMeat := 13 / 20                     -- 65% raw skeletal meat floor (house spec; 319.180(a) sets no %)
+    maxPoultryExclWater := 3 / 20 }                -- 15% of total ingredients excluding water (9 CFR 319.180(a))
 
 end RobustFormulation

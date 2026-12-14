@@ -153,4 +153,16 @@ theorem farkas (m n : Nat) (M : Mat) (b y : Vec)
   have hsame : dot m y (mulVec M n x) = dot m y b := dot_congr_right m y _ _ hMx
   grind
 
+/-- **Farkas** (SPEC.md §3.3), inequality form:
+    `y ≥ 0 ∧ yᵀA ≤ 0 ∧ yᵀb > 0 → ¬∃ x ≥ 0, A x ≥ b`. -/
+theorem farkasIneq (m n : Nat) (A : Mat) (b y : Vec)
+    (hy : ∀ i < m, 0 ≤ y i) (hyA : ∀ j < n, vecMul m y A j ≤ 0) (hyb : 0 < dot m y b) :
+    ¬ ∃ x : Vec, (∀ j < n, 0 ≤ x j) ∧ (∀ i < m, b i ≤ mulVec A n x i) := by
+  rintro ⟨x, hx, hAx⟩
+  have h1 := dot_le_dot m b (mulVec A n x) y hAx hy
+  rw [dot_comm m b y, dot_comm m (mulVec A n x) y, dot_mulVec] at h1
+  have h2 := dot_le_dot n (vecMul m y A) (fun _ => 0) x hyA hx
+  rw [dot_zero_left] at h2
+  grind
+
 end RobustFormulation
