@@ -95,7 +95,8 @@ Every evaluation returns `verified | infeasible | indeterminate | invalid`:
 - **Phase 2 (Complete + Closed):** Core theorems proved (`435939c`); adversarial audit remediated (`5367e25`, `47f10e3`, `6788309`).
 - **Phase 3 (Complete + Closed):** Python `Decimal`-validated HiGHS solver $\to$ `Witnesses.lean` Cases A–D, canonical LP bridge, cross-SciPy determinism (`ad62966`).
 - **Phase 4 (Complete + Closed at `1a49667`):** Physical mass conservation $f_j + w_j + p_j + s_j \le 1$ via exact Lagrangian duality ($\lambda \in \{0, 1\}$) in additive modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`, `Phase4Regressions.lean`).
-- **Phase 5 (Active — Two-Sided Residual Closure, Operational Guardbands & Weighing Robustness):** Two-layer additive expansion separating category-agnostic mathematics (`SlabCore.lean`) from USDA FSIS sausage adapters (`ResidualSlab.lean`, `OperationalMargins.lean`, `Phase5Witnesses.lean`, `Phase5Regressions.lean`).
+- **Phase 5 (Complete + Closed at `7c23dd5`):** Two-layer additive expansion separating category-agnostic mathematics (`SlabCore.lean`) from USDA FSIS sausage adapters (`ResidualSlab.lean`, `OperationalMargins.lean`, `Phase5Witnesses.lean`, `Phase5Regressions.lean`).
+- **Phase 6 (Active — Multi-Category Proof: FDA Dairy Standardization under `21 CFR 131.110` on Untouched `SlabCore.lean`):** Three-component equality-slab milk standardization (`fat + msnf + water = 1`) and Coriolis silo metering in additive modules (`DairyStandardization.lean`, `Phase6Witnesses.lean`, `Phase6Regressions.lean`) with zero edits to `SlabCore.lean`, `Certificates.lean`, `Checker.lean`, or any Phase 1–5 sausage module.
 
 ---
 
@@ -152,3 +153,36 @@ All v1 and closed Phase 4 modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`
    - **Phase 5b-2 `0.1 kg`-Grid `100 kg` Guardbanded Plant Batch:** `[43.8, 30.7, 20.7, 1.7, 1.6, 1.5]` kg = `372977/100000` (`$3.729770/kg`, still below v1 box `$3.732675/kg` despite full guardbands, `[0.875, 0.925]` yield, scale tolerances, and `0.1 kg` discretization).
 
 5. **Out-of-Scope Boundary:** Non-moisture fat/protein drip loss (bilinear), cure/nitrite/phosphate statutory limits, microbial lethality, and commercial plant release remain outside the trusted computing base.
+
+
+---
+
+## 9. Phase 6: FDA Dairy Standardization (`21 CFR 131.110`) on Untouched `SlabCore.lean`
+
+Phase 6 proves multi-category generality: `SlabCore.lean`, `Certificates.lean`, `Checker.lean`, and all Phase 1–5 sausage modules and CSVs remain frozen and unmodified. `DairyStandardization.lean` imports **only** `SlabCore` and `Checker` (zero references to `FSISLimits`, `IngredientBox`, `BoxRobust`, `CoupledSimplex`, `ResidualSlab`, or `OperationalMargins`).
+
+1. **Three-Component Equality Slab (`SlabBox 3`, `sumLo = 1, sumHi = 1`):**
+   - Each milk/dairy stream in `data/dairy_streams.csv` carries `DairyRole` (`rawMilk | skimMilk | cream | condensedSkim | dryWholeMilk | nfdm | addedWater`), COA intervals for milkfat $f_j \in [\underline{f}_j, \overline{f}_j]$, milk solids not fat $\text{msnf}_j \in [\underline{m}_j, \overline{m}_j]$, and water $w_j \in [\underline{w}_j, \overline{w}_j]$, and exact physical mass conservation $f_j + m_j + w_j = 1$.
+   - Validity (`checkDairyLimitsValid`, `checkDairyLineValid`, `checkDairyDuplicatesConsistent`, `checkDairyBlendValid`) lifts via `SlabCore.exists_inSlab` to non-emptiness (`checkDairyBlendValid_nonempty`), while upper/lower component bounds delegate directly to `SlabCore.slabUpper 3` and `SlabCore.slabLower 3`.
+
+2. **Modeled Baseline Limits (`defaultDairyLimits` — Regulatory vs. House Specs):**
+   - **Statutory composition (`21 CFR 131.110(a)`):** Milk in final package form contains not less than `3.25%` milkfat (`13/400`), not less than `8.25%` milk solids not fat (`33/400`), and permits standardization only by separating milkfat or adding cream, concentrated milk, dry whole milk, skim milk, concentrated/condensed skim milk, or nonfat dry milk (`addedWater = 0`).
+   - **House product & process specs (not CFR):** Milkfat giveaway ceiling `≤ 3.75%` (`3/80`), total milk solids ($f + m$) band `[12.00%, 12.90%]` (`[3/25, 129/1000]`), whole-milk base floor `rawMilk ≥ 50%` (`1/2`), and powder dispersion ceiling `nfdm ≤ 3%` (`3/100`).
+   - **Explicit Exclusions (outside TCB):** Pasteurization / ultrapasteurization (`21 CFR 131.110(a)` / PMO), optional vitamin A/D carriers (`131.110(b)`), optional characterizing flavorings (`131.110(c)`), AOAC methods of analysis (`131.110(d)`), and labeling (`131.110(e)`).
+
+3. **Canonical 10-Row Dairy LPs & Coriolis Metering (`buildDairySlabLP`, `buildDairyBoxLP`, `buildDairyScaleLP`):**
+   - **Rows `0–1`:** $\sum x_j = 1$ (unshifted); **Row `2`:** `-roleSum .addedWater ≥ 0` (unshifted; enforces `addedWater = 0`); **Row `3`:** `rawMilk ≥ minRawMilk`; **Row `4`:** `nfdm ≤ maxNFDM`; **Rows `5–6`:** `fat ∈ [minFat, maxFat]`; **Row `7`:** `msnf ≥ minMSNF`; **Rows `8–9`:** `fat + msnf ∈ [minTS, maxTS]` (couples `fat` and `msnf` through `water = 1 - fat - msnf`).
+   - **Coriolis Silo Metering (`defaultDairyScale`):** `batchMassKg = 10000`, `taus = [1/1000, 1/1000, 2/10000, 2/10000, 0]` (`±10 kg` raw milk/skim, `±2 kg` cream/condensed skim, `0 kg` closed unused NFDM chute). Rows `3–9` shift by $\sum |a_{ij} - \text{rhs}_i| \tau_j$ via `SlabCore.symMassBox_ratio_ge`; verified designated silo sheet wrappers (`checkOnGrid 1`, `checkDesignatedDairyBatch`, `evaluateDesignatedDairyBatch`) bind `10,000 kg`, ordered `defaultDairyScale`, `5` streams, and `1 kg` batch increments.
+   - **Gate-3 Parity Built In:** Exact 3-part nominal closure (`fat_nom + msnf_nom + water_nom = 1`) in `validate_dairy_csv`, full Lean/Python input validation parity (`dairy_limits_valid`, `dairy_line_valid`, `dairy_duplicates_consistent`, `dairy_scale_valid`, `dairy_batch_inputs_valid`), and length-guarded `evaluateDairyWithFarkas`.
+
+4. **Verified Target Phase 6 Benchmark Numbers (`data/dairy_streams.csv`, USD/kg Batch, `ε = 0`):**
+   - **Dairy Nominal Optimum:** `115159/254450` (`$0.452580/kg`)
+   - **Dairy Independent-Box Optimum:** `36637127/75256000` (`$0.486833/kg`; Box PoR `13118225223/382977784000` = `+$0.034253/kg`)
+   - **Dairy Equality-Slab Optimum (`SlabBox 3`):** `7153/15300` (`$0.467516/kg`; Slab PoR `1162963/77861700` = `+$0.014936/kg`)
+   - **Box Over-Conservatism Eliminated:** `222418751/11514168000` (`$0.019317/kg`, `56.39%` of box PoR). Slab optimum is `.verified` under `evaluateFrozenDairyBenchmark` and `.indeterminate` under independent box, failing Row `8` (`minTS`) only by `≈ -0.002913`.
+   - **Tight-TS Feasibility Separation (`maxTS = 12.80%`):** Independent box is **infeasible** (Farkas ray) while equality slab remains `.verified` at `7153/15300`.
+   - **Coriolis Metering Continuous Optimum (`defaultDairyScale`):** `2749464859/5868500000` (`$0.468512/kg`; `x_j ≥ τ_j` holds on all 5 streams).
+   - **Executable `1 kg`-Grid `10,000 kg` Silo Batch Sheet:** `[9387, 582, 5, 26, 0]` kg = `58567/125000` (`$0.468536/kg`), `.verified` under `evaluateDesignatedDairyBatch`.
+   - **Case B (Nominal-Passes / Robust-Fails):** Nominal optimum drops to `1847203/61068000` (`≈ 3.0248% < 3.25%` milkfat) on a mass-closed seasonal lot.
+   - **Case C (Farkas Infeasibility):** Restricting to `[raw_milk, raw_skim, cream_40]` with `minMSNF = 9.00%` is `.infeasible` with a kernel-checked Farkas ray.
+   - **Case D (`21 CFR 131.110(a)` Added-Water Adulteration):** `[0, 0, 8.5%, 0, 8.8%, 82.7%]` (`cream_40` + `nfdm` + `added_water`) satisfies compositional rows `5–9` and is rejected independently by rows `2` (`addedWater = 0`), `3` (`rawMilk ≥ 50%`), and `4` (`nfdm ≤ 3%`).
