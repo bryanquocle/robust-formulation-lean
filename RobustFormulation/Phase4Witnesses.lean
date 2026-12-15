@@ -4,6 +4,8 @@
 -- (moisture-only cook shrink, the listed limits, SPEC.md §5 exclusions). HiGHS only chooses a
 -- basis; exact rational certificates are rebuilt in Python and re-checked by the kernel.
 -- Units: costs are USD per kg of RAW batch (before cook shrink).
+-- Rounded decimal tables are display-only (P4-02): a rounded or discretized recipe must pass
+-- `evaluateFrozenCoupledBenchmark` in exact Rat before it is called verified.
 import RobustFormulation.CoupledSimplex
 import RobustFormulation.Witnesses
 
@@ -31,6 +33,30 @@ theorem coupledA_nominal_optimal :
 theorem coupledA_price_of_robustness_certified :
     checkCoupledPriceOfRobustness L ings noms yNom coupledRobustCert nominalCert = true := by
   decide +kernel
+
+/-- P4-03: the designated benchmark Price of Robustness. Limits `L` (`defaultFSISLimits`),
+    ingredients `Witnesses.ings`, nominals `Witnesses.noms` and nominal yield `Witnesses.yNom` =
+    (9/10) are fixed; only the two certificates are inputs, and both must have epsilon = 0. -/
+def checkDesignatedCoupledPoR (rob nom : PrimalDualCert) : Bool :=
+  checkCoupledPriceOfRobustness L ings noms yNom rob nom
+
+theorem designated_bindings : L = defaultFSISLimits ∧ yNom = (9/10) := ⟨rfl, rfl⟩
+
+theorem coupledA_designated_por_certified :
+    checkDesignatedCoupledPoR coupledRobustCert nominalCert = true := by
+  decide +kernel
+
+theorem checkDesignatedCoupledPoR_sound {rob nom : PrimalDualCert}
+    (h : checkDesignatedCoupledPoR rob nom = true) :
+    rob.epsilon = 0 ∧ nom.epsilon = 0 ∧
+    (∀ x' : Vec, CoupledEndpoints L (blendOf ings x') →
+      lpCost ings (Vec.ofList rob.primal) ≤ lpCost ings x') ∧
+    (∀ x' : Vec,
+      CoupledEndpoints (nominalLimits L yNom) (blendOf (nominalIngs ings noms) x') →
+        lpCost (nominalIngs ings noms) (Vec.ofList nom.primal) ≤
+          lpCost (nominalIngs ings noms) x') :=
+  have s := checkCoupledPriceOfRobustness_sound h
+  ⟨s.2.2.1, s.2.2.2.1, s.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2⟩
 
 theorem coupledA_optimum : coupledRobustCert.primalObj = (2319860921/650000000) := by decide +kernel
 

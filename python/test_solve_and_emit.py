@@ -370,5 +370,67 @@ class Phase4Pipeline(unittest.TestCase):
         self.assertEqual(out_path.read_text(encoding="utf-8"), committed.read_text(encoding="utf-8"))
 
 
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase4Gate3(unittest.TestCase):
+    """Gate 3 remediation (audits/phase-4/Phase4-Remediation-Handoff.md)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P4_gate3.lean"
+        cls.out = se.run_pipeline_phase4(GOOD_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+        cls.ings = se.load_ingredients(GOOD_CSV)
+
+    def test_designated_por_emitted(self):
+        self.assertIn("def checkDesignatedCoupledPoR (rob nom : PrimalDualCert) : Bool :", self.text)
+        self.assertIn("theorem coupledA_designated_por_certified", self.text)
+        self.assertIn("checkCoupledPriceOfRobustness L ings noms yNom rob nom", self.text)
+        self.assertIn("yNom = (9/10)", self.text)
+        self.assertIn("evaluateFrozenCoupledBenchmark", self.text)  # rounding note in header
+
+    def test_benchmarks_preserved(self):
+        self.assertEqual(self.out["nominal_obj"], Fraction(25014841, 8125000))
+        self.assertEqual(self.out["robust_obj"], Fraction(75400032293, 20200000000))
+        self.assertEqual(self.out["coupled_obj"], Fraction(2319860921, 650000000))
+        self.assertEqual(self.out["por"], Fraction(24513357, 50000000))
+        self.assertEqual(self.out["saving"], Fraction(1719064309, 10504000000))
+
+    def test_exact_optimum_feasible(self):
+        self.assertTrue(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, self.out["coupled_x"]))
+
+    def test_rounded_variant_rejected(self):
+        x = self.out["coupled_x"]
+        for places in (3, 4):
+            disp = se.round_display(x, places)
+            self.assertNotEqual(disp, list(x))
+            self.assertFalse(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, disp))
+        shown = [Fraction(402, 1000), Fraction(330, 1000), Fraction(220, 1000),
+                 Fraction(176, 10000), Fraction(155, 10000), Fraction(150, 10000)]
+        self.assertEqual(sum(shown), Fraction(10001, 10000))  # displayed table sums to 100.01%
+        self.assertFalse(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, shown))
+        water_cut = [Fraction(402, 1000), Fraction(33, 100), Fraction(2199, 10000),
+                     Fraction(176, 10000), Fraction(155, 10000), Fraction(15, 1000)]
+        self.assertEqual(sum(water_cut), 1)
+        self.assertFalse(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, water_cut))
+
+    def test_wrong_length_rejected(self):
+        x = list(self.out["coupled_x"])
+        self.assertFalse(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, x + [Fraction(-1)]))
+        self.assertFalse(se.coupled_feasible(se.DEFAULT_LIMITS, self.ings, x[:-1]))
+
+    def test_rounding_warning_text(self):
+        self.assertIn("display-only", se.ROUNDING_WARNING)
+        self.assertIn("evaluateFrozenCoupledBenchmark", se.ROUNDING_WARNING)
+
+    def test_regeneration_byte_identical_both(self):
+        for name, fn in (("Witnesses.lean", se.run_pipeline), ("Phase4Witnesses.lean", se.run_pipeline_phase4)):
+            a, b = Path(_TMP.name) / f"g1_{name}", Path(_TMP.name) / f"g2_{name}"
+            fn(GOOD_CSV, a)
+            fn(GOOD_CSV, b)
+            committed = (REPO / "RobustFormulation" / name).read_text(encoding="utf-8")
+            self.assertEqual(a.read_bytes(), b.read_bytes())
+            self.assertEqual(a.read_text(encoding="utf-8"), committed)
+
+
 if __name__ == "__main__":
     unittest.main()
