@@ -259,6 +259,30 @@ def lower(name: str, ing: Ingredient) -> Fraction:
     return sum((worst_lower(Fraction(c), iv) for c, iv in zip(k, ivs)), Fraction(0))
 
 
+def sub_one_upper(name: str, ing: Ingredient) -> Fraction:
+    """Lean `(LinCoeff.subOne k).upper ing`: the box upper bound of `k - 1`."""
+    k = kappa(name, ing)
+    ivs = (ing.fat, ing.moisture, ing.protein, ing.salt)
+    return sum((worst_upper(Fraction(c) - 1, iv) for c, iv in zip(k, ivs)), Fraction(0))
+
+
+def coupled_upper(name: str, ing: Ingredient) -> Fraction:
+    """Lean `LinCoeff.coupledUpper` (Phase 4): exact upper bound of `k` over the COA box cut by
+    mass closure `f + w + p + s <= 1`, `min(upper k, 1 + upper (k - 1))`."""
+    return min(upper(name, ing), 1 + sub_one_upper(name, ing))
+
+
+def coupled_line_valid(ing: Ingredient) -> bool:
+    """Lean `checkCoupledLineValid` non-emptiness guard: the lower corner is mass-closed."""
+    return ing.fat[0] + ing.moisture[0] + ing.protein[0] + ing.salt[0] <= 1
+
+
+def check_coupled_inputs(ings: list[Ingredient]) -> None:
+    bad = [i.name for i in ings if not coupled_line_valid(i)]
+    if bad:
+        raise ValueError(f"coupled box empty (fat_min + moisture_min + protein_min + salt_min > 1): {bad}")
+
+
 def role_ind(role: str, ing: Ingredient) -> Fraction:
     return Fraction(1) if ing.role == role else Fraction(0)
 
@@ -266,8 +290,10 @@ def role_ind(role: str, ing: Ingredient) -> Fraction:
 ROBUST_M = 22
 
 
-def robust_rows(lim: Limits, ings: list[Ingredient]) -> list[tuple[list[Fraction], Fraction]]:
-    """Exact mirror of Lean `robustRow` (row i: rhs <= sum_j coeff_j * x_j)."""
+def robust_rows(lim: Limits, ings: list[Ingredient], up=None) -> list[tuple[list[Fraction], Fraction]]:
+    """Exact mirror of Lean `robustRow` (row i: rhs <= sum_j coeff_j * x_j). With
+    `up=coupled_upper` it mirrors Lean `coupledRow` (Phase 4, rows 8-13 and 18-19)."""
+    up = upper if up is None else up
     lo, hi = lim.y_lo, lim.y_hi
     L, g = lim.max_fat_plus_aw, lim.group2_allowance
     P = lim.max_poultry_excl_water
@@ -286,17 +312,17 @@ def robust_rows(lim: Limits, ings: list[Ingredient]) -> list[tuple[list[Fraction
     for y in (lo, hi):
         rows.append(row(lambda i: -role_ind("binder_spi", i), -(lim.max_spi * y)))
     for y in (lo, hi):
-        rows.append(row(lambda i: -upper("fat", i), -(lim.max_fat * y)))
+        rows.append(row(lambda i: -up("fat", i), -(lim.max_fat * y)))
     for y in (lo, hi):
-        rows.append(row(lambda i: -upper("branch1", i), -(1 + (L - 1) * y)))
+        rows.append(row(lambda i: -up("branch1", i), -(1 + (L - 1) * y)))
     for y in (lo, hi):
-        rows.append(row(lambda i: -upper("branch2", i), -(1 + (L - 1 + 4 * g) * y)))
+        rows.append(row(lambda i: -up("branch2", i), -(1 + (L - 1 + 4 * g) * y)))
     for y in (lo, hi):
         rows.append(row(lambda i: lower("protein", i), lim.min_protein * y))
     for y in (lo, hi):
         rows.append(row(lambda i: lower("salt", i), lim.min_salt * y))
     for y in (lo, hi):
-        rows.append(row(lambda i: -upper("salt", i), -(lim.max_salt * y)))
+        rows.append(row(lambda i: -up("salt", i), -(lim.max_salt * y)))
     for y in (lo, hi):
         rows.append(row(lambda i: lower("moisture", i), 1 - y))
     assert len(rows) == ROBUST_M
@@ -317,6 +343,12 @@ def build_robust_lp(lim: Limits, ings: list[Ingredient]) -> LP:
     return LP([r[0] for r in rows], [r[1] for r in rows], [i.cost for i in ings])
 
 
+def build_coupled_robust_lp(lim: Limits, ings: list[Ingredient]) -> LP:
+    """Exact mirror of Lean `buildCoupledRobustLP` (Phase 4)."""
+    rows = robust_rows(lim, ings, up=coupled_upper)
+    return LP([r[0] for r in rows], [r[1] for r in rows], [i.cost for i in ings])
+
+
 def nominal_ingredient(ing: Ingredient) -> Ingredient:
     f, w, p, s = ing.nominal
     return replace(ing, fat=(f, f), moisture=(w, w), protein=(p, p), salt=(s, s))
@@ -324,6 +356,11 @@ def nominal_ingredient(ing: Ingredient) -> Ingredient:
 
 def build_nominal_lp(lim: Limits, ings: list[Ingredient], y_nom: Fraction) -> LP:
     return build_robust_lp(replace(lim, y_lo=y_nom, y_hi=y_nom), [nominal_ingredient(i) for i in ings])
+
+
+def build_coupled_nominal_lp(lim: Limits, ings: list[Ingredient], y_nom: Fraction) -> LP:
+    return build_coupled_robust_lp(replace(lim, y_lo=y_nom, y_hi=y_nom),
+                                   [nominal_ingredient(i) for i in ings])
 
 
 def dot(u, v) -> Fraction:
@@ -954,6 +991,235 @@ end RobustFormulation.Witnesses
 '''
 
 
+# ---------------------------------------------------------------------------
+# Phase 4: coupled mass-closure simplex (CoupledSimplex.lean), Phase4Witnesses.lean
+# ---------------------------------------------------------------------------
+
+
+def unphysical_corner(lim: Limits, ings, x):
+    """Box corner (no mass closure) that maximizes the 318.22(b) branch 2 functional per
+    ingredient, at Y_hi: fat and moisture at max, non-Group-2 protein at min, salt at min."""
+    comps = []
+    for i in ings:
+        comps.append((i.fat[1], i.moisture[1], i.protein[0], i.salt[0]))
+    conj = compliance_conjuncts(lim, ings, x, comps, lim.y_hi)
+    if conj[7]:
+        raise ValueError("box corner does not break fat + added water")
+    over = [k for k, c in enumerate(comps) if not mass_closed(c)]
+    if not over:
+        raise ValueError("corner lot is mass-closed; Phase 4 would be unsound")
+    return comps, over
+
+
+def run_pipeline_phase4(csv_path: Path, emit: Path) -> dict:
+    lim = DEFAULT_LIMITS
+    ings = load_ingredients(csv_path)
+    check_coupled_inputs(ings)
+    y_nom = (lim.y_lo + lim.y_hi) / 2
+
+    # Coupled Case A, against the v1 nominal certificate (point boxes: same matrix)
+    clp = build_coupled_robust_lp(lim, ings)
+    res = highs(clp)
+    if res.status != 0:
+        raise ValueError(f"coupled robust LP not solved: {res.message}")
+    coupled = exact_vertex(clp, res)
+    rlp = build_robust_lp(lim, ings)
+    robust = exact_vertex(rlp, highs(rlp))
+    nlp = build_nominal_lp(lim, ings, y_nom)
+    nominal = exact_vertex(nlp, highs(nlp))
+    cnlp = build_coupled_nominal_lp(lim, ings, y_nom)
+    if not (cnlp.A == nlp.A and cnlp.b == nlp.b and check_primal_dual(cnlp, nominal)):
+        raise ValueError("v1 nominal certificate does not check on the coupled nominal LP")
+    if not all(sum(c) <= 1 for c in (i.nominal for i in ings)):
+        raise ValueError("nominal compositions are not mass-closed")
+    por = coupled.obj - nominal.obj
+    saving = robust.obj - coupled.obj
+
+    # Strict separation: the coupled optimum fails exactly the v1 rows below
+    v1_lhs = mat_vec(rlp.A, coupled.x)
+    v1_failed = [i for i in range(ROBUST_M) if v1_lhs[i] < rlp.b[i]]
+    if not v1_failed:
+        raise ValueError("coupled optimum already passes v1; no separation")
+    lot, over = unphysical_corner(lim, ings, coupled.x)
+
+    # Coupled Case C: Witnesses.widened under mass closure
+    wide = widen(ings)
+    check_coupled_inputs(wide)
+    wlp = build_coupled_robust_lp(lim, wide)
+    if highs(wlp).status != 2:
+        raise ValueError("coupled Case C LP is feasible; emit a conditional check instead")
+    ray = farkas_ray(wlp)
+
+    # Tamper: same coefficient as v1 (pork, fat row at Y_lo), binding at the coupled optimum
+    pork = next(j for j, i in enumerate(ings) if i.name == "pork_50_50")
+    t_row = 8
+    if clp.b[t_row] != dot(clp.A[t_row], coupled.x):
+        raise ValueError("coupled tamper row is not binding")
+    t_val = clp.A[t_row][pork] + Fraction(1, 10)
+    tA = [list(r) for r in clp.A]
+    tA[t_row][pork] = t_val
+    tampered = exact_vertex(LP(tA, clp.b, clp.c), highs(LP(tA, clp.b, clp.c)))
+    if check_primal_dual(clp, tampered):
+        raise ValueError("tampered certificate unexpectedly checks on the coupled LP")
+
+    path7 = ".2" * 7 + ".1"
+    text = LEAN_TEMPLATE_P4.format(
+        coupled=lean_cert(coupled), coupled_obj=q(coupled.obj),
+        coupled_float=f"{float(coupled.obj):.6f}", por=q(por), por_float=f"{float(por):.6f}",
+        por_pct=f"{float(por / nominal.obj) * 100:.2f}", saving=q(saving),
+        saving_float=f"{float(saving):.6f}",
+        saving_pct=f"{float(saving / (robust.obj - nominal.obj)) * 100:.2f}",
+        v1_failed=", ".join(str(i) for i in v1_failed),
+        v1_failed_list="[" + ", ".join(str(i) for i in v1_failed) + "]",
+        lot=", ".join(lean_comp(c) for c in lot), over_comp=lean_comp(lot[over[0]]),
+        over_name=ings[over[0]].name, over_pct=f"{float(sum(lot[over[0]])) * 100:g}",
+        yhi=q(lim.y_hi), conj_path=path7, ray=qlist(ray), t_row=t_row, t_col=pork,
+        t_val=q(t_val), tampered=lean_cert(tampered), m=ROBUST_M, n=len(ings),
+    )
+    with emit.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return {"coupled_obj": coupled.obj, "nominal_obj": nominal.obj, "robust_obj": robust.obj,
+            "por": por, "saving": saving, "coupled_x": coupled.x, "v1_failed_rows": v1_failed,
+            "corner_lot": lot, "corner_over": over, "ray": ray, "tampered_x": tampered.x}
+
+
+LEAN_TEMPLATE_P4 = """-- GENERATED by python/solve_and_emit.py --emit-phase4 from data/sausage_ingredients.csv.
+-- Do not edit by hand. Phase 4 (SPEC.md §7): every ingredient lot is mass-closed,
+-- fat + moisture + protein + salt <= 1, inside its COA box. Other scope as Witnesses.lean
+-- (moisture-only cook shrink, the listed limits, SPEC.md §5 exclusions). HiGHS only chooses a
+-- basis; exact rational certificates are rebuilt in Python and re-checked by the kernel.
+-- Units: costs are USD per kg of RAW batch (before cook shrink).
+import RobustFormulation.CoupledSimplex
+import RobustFormulation.Witnesses
+
+namespace RobustFormulation.Phase4Witnesses
+open RobustFormulation RobustFormulation.Witnesses
+
+set_option maxHeartbeats 16000000
+
+/-! ## Coupled Case A: optimum and exact Price of Robustness (epsilon = 0)
+
+Same ingredients, limits, nominal compositions and nominal yield as `Witnesses`. The nominal
+certificate is `Witnesses.nominalCert`: on point boxes the coupled and v1 LPs coincide. -/
+
+/-- Coupled robust optimum: ${coupled_float}/kg raw batch (mass-closed COA box x yield interval). -/
+def coupledRobustCert : PrimalDualCert := {coupled}
+
+theorem coupledA_robust_optimal : checkCoupledRobustOptimal L ings coupledRobustCert = true := by
+  decide +kernel
+theorem coupledA_nominal_optimal :
+    checkCoupledRobustOptimal (nominalLimits L yNom) (nominalIngs ings noms) nominalCert = true := by
+  decide +kernel
+
+/-- Mass-closed nominal compositions in their boxes, Y = 0.90 in range, both certificates
+    epsilon = 0, optimal on their canonical coupled LPs, and valid. -/
+theorem coupledA_price_of_robustness_certified :
+    checkCoupledPriceOfRobustness L ings noms yNom coupledRobustCert nominalCert = true := by
+  decide +kernel
+
+theorem coupledA_optimum : coupledRobustCert.primalObj = {coupled_obj} := by decide +kernel
+
+/-- **Coupled Price of Robustness** = ${por_float}/kg raw batch (+{por_pct}% over nominal). -/
+theorem coupledA_price_of_robustness :
+    coupledRobustCert.primalObj - nominalCert.primalObj = {por} := by
+  decide +kernel
+
+/-- **Box over-conservatism removed** = v1 box optimum - coupled optimum = ${saving_float}/kg
+    raw batch ({saving_pct}% of the v1 box premium). -/
+theorem coupledA_box_savings : robustCert.primalObj - coupledRobustCert.primalObj = {saving} := by
+  decide +kernel
+
+/-- No blend of these ingredients that meets the coupled endpoints is cheaper. -/
+theorem coupledA_min_cost :
+    ∀ x' : Vec, CoupledEndpoints L (blendOf ings x') →
+      lpCost ings (Vec.ofList coupledRobustCert.primal) ≤ lpCost ings x' :=
+  (checkCoupledPriceOfRobustness_sound coupledA_price_of_robustness_certified).2.2.2.2.2.2.1
+
+/-! ## Strict separation: coupled-verified, v1-indeterminate -/
+
+def coupledBlend : Blend := blendOf ings (Vec.ofList coupledRobustCert.primal)
+
+theorem separation_coupled_verified : evaluateCoupled L coupledBlend = .verified := by
+  decide +kernel
+theorem separation_v1_indeterminate : evaluate L coupledBlend = .indeterminate := by
+  decide +kernel
+theorem separation_v1_valid : checkValid L coupledBlend = true := by decide +kernel
+
+/-- On the v1 canonical LP the coupled optimum fails exactly rows {v1_failed}. -/
+theorem separation_v1_failed_rows :
+    (List.range {m}).filter (fun i => !decide ((buildRobustLP L ings).b i ≤
+      mulVec (buildRobustLP L ings).A {n} (Vec.ofList coupledRobustCert.primal) i)) = {v1_failed_list} := by
+  decide +kernel
+
+theorem coupledBlend_compliant :
+    ∀ (r : List Comp) (Y : Rat), RealizesCoupled coupledBlend r → inInterval Y L.cookYield →
+      Compliant L coupledBlend r Y :=
+  evaluateCoupled_verified_sound separation_coupled_verified
+
+/-- Box corner per ingredient (fat and moisture at max, protein and salt at min). It is inside
+    every COA box but not mass-closed: {over_name} sums to {over_pct}%. -/
+def unphysicalCornerLot : List Comp := [{lot}]
+
+theorem corner_realizes : Realizes coupledBlend unphysicalCornerLot :=
+  checkRealizes_sound _ _ (by decide +kernel)
+
+theorem corner_not_mass_closed : ∃ c ∈ unphysicalCornerLot, ¬ c.MassClosed :=
+  ⟨{over_comp}, by decide +kernel, by unfold Comp.MassClosed; decide +kernel⟩
+
+/-- The corner lot breaks fat + added water <= 40% (9 CFR 319.180(a), 318.22(b)) at Y = {yhi},
+    which is why v1 cannot verify the blend. -/
+theorem corner_not_compliant : ¬ Compliant L coupledBlend unphysicalCornerLot {yhi} := by
+  intro h
+  simp only [Compliant] at h
+  exact absurd h{conj_path} (by decide +kernel)
+
+/-- Phase 4 accepts the blend soundly: the failing lot is not a coupled realization. -/
+theorem corner_not_coupled : ¬ RealizesCoupled coupledBlend unphysicalCornerLot := fun h =>
+  corner_not_compliant (coupledBlend_compliant _ _ h (by unfold inInterval; decide +kernel))
+
+/-! ## Coupled Case C: `Witnesses.widened` stays infeasible under mass closure -/
+
+/-- The widened boxes are non-empty under mass closure (lower corners sum to at most 1). -/
+theorem coupledC_widened_nonempty :
+    widened.all (fun i => decide (i.fat.lo + i.moisture.lo + i.protein.lo + i.salt.lo ≤ 1)) = true := by
+  decide +kernel
+
+def coupledCaseCRay : FarkasCert := ⟨{ray}⟩
+
+theorem coupledC_ray_checks :
+    checkFarkasIneq (buildCoupledRobustLP L widened).m (buildCoupledRobustLP L widened).n
+      (buildCoupledRobustLP L widened).A (buildCoupledRobustLP L widened).b coupledCaseCRay = true := by
+  decide +kernel
+
+theorem coupledC_no_coupled_blend : ∀ x : Vec, ¬ CoupledEndpoints L (blendOf widened x) :=
+  coupledRobustLP_farkas_sound coupledC_ray_checks
+
+theorem coupledC_verdict :
+    evaluateCoupledWithFarkas L widened coupledRobustCert.primal coupledCaseCRay = .infeasible := by
+  decide +kernel
+
+/-! ## Tampered coupled matrix: same size, one altered coefficient -/
+
+/-- Canonical coupled LP with entry ({t_row}, {t_col}) (pork in the 30% fat row at Y_lo) altered. -/
+def coupledTamperedA : Mat := fun i j =>
+  if i = {t_row} ∧ j = {t_col} then {t_val} else (buildCoupledRobustLP L ings).A i j
+
+def coupledTamperedCert : PrimalDualCert := {tampered}
+
+theorem coupledTamper_differs : coupledTamperedA {t_row} {t_col} ≠ (buildCoupledRobustLP L ings).A {t_row} {t_col} := by
+  decide +kernel
+theorem coupledTamper_checks_on_tampered_matrix :
+    checkPrimalDual {m} {n} coupledTamperedA (buildCoupledRobustLP L ings).b
+      (buildCoupledRobustLP L ings).c coupledTamperedCert = true := by
+  decide +kernel
+theorem coupledTamper_rejected_by_canonical_lp :
+    checkCoupledRobustOptimal L ings coupledTamperedCert = false := by
+  decide +kernel
+
+end RobustFormulation.Phase4Witnesses
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate ingredient COA intervals, solve the robust sausage LP, emit Lean witnesses."
@@ -964,6 +1230,8 @@ def main() -> int:
                         help="Validate the CSV (stdlib only) and exit.")
     parser.add_argument("--emit", type=Path, default=Path("RobustFormulation/Witnesses.lean"),
                         help="Output path for the generated Lean 4 witness module.")
+    parser.add_argument("--emit-phase4", type=Path, default=None, metavar="PATH",
+                        help="Also emit the Phase 4 coupled witness module (Phase4Witnesses.lean).")
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
@@ -984,6 +1252,12 @@ def main() -> int:
     print(f"Price of Robustness {out['por']} = {float(out['por']):.6f} $/kg")
     print(f"Case B violated conjunct index: {out['violated_conjunct']}")
     print(f"Wrote {args.emit}")
+    if args.emit_phase4 is not None:
+        p4 = run_pipeline_phase4(args.csv, args.emit_phase4)
+        print(f"Coupled optimum {p4['coupled_obj']} = {float(p4['coupled_obj']):.6f} $/kg")
+        print(f"Coupled Price of Robustness {p4['por']} = {float(p4['por']):.6f} $/kg")
+        print(f"Saved vs v1 box {p4['saving']} = {float(p4['saving']):.6f} $/kg")
+        print(f"Wrote {args.emit_phase4}")
     return 0
 
 

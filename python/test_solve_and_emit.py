@@ -290,5 +290,85 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(out_path.read_text(encoding="utf-8"), committed.read_text(encoding="utf-8"))
 
 
+def overfull_beef(rows):
+    """Beef lower corner 0.18 fat + 0.66 moisture + 0.17 protein = 1.01 (still a valid v1 CSV)."""
+    rows[0].update(moisture_min="0.66", moisture_nom="0.66", moisture_max="0.70",
+                   protein_min="0.17", protein_nom="0.17")
+    return rows
+
+
+class CoupledMirror(unittest.TestCase):
+    """Phase 4 mirrors of Lean `coupledUpper` / `checkCoupledLineValid` (no scipy needed)."""
+
+    def setUp(self):
+        self.ings = {i.name: i for i in se.load_ingredients(GOOD_CSV)}
+
+    def test_coupled_upper_values(self):
+        beef, pork = self.ings["beef_80_20"], self.ings["pork_50_50"]
+        self.assertEqual(se.upper("branch2", beef), Fraction(11, 50))
+        self.assertEqual(se.coupled_upper("branch2", beef), Fraction(1, 5))
+        self.assertEqual(se.coupled_upper("branch2", pork), Fraction(11, 20))
+        self.assertEqual(se.coupled_upper("fat", beef), Fraction(11, 50))
+
+    def test_coupled_upper_never_above_box(self):
+        for ing in self.ings.values():
+            for name in ("fat", "branch1", "branch2", "salt"):
+                self.assertLessEqual(se.coupled_upper(name, ing), se.upper(name, ing))
+
+    def test_coupled_rows_differ_only_on_upper_rows(self):
+        ings = list(self.ings.values())
+        v1 = se.build_robust_lp(se.DEFAULT_LIMITS, ings)
+        cp = se.build_coupled_robust_lp(se.DEFAULT_LIMITS, ings)
+        changed = {i for i in range(se.ROBUST_M) if v1.A[i] != cp.A[i]}
+        self.assertTrue(changed <= {8, 9, 10, 11, 12, 13, 18, 19})
+        self.assertEqual(changed, {10, 11, 12, 13})
+        self.assertEqual(v1.b, cp.b)
+
+    def test_shipped_csv_passes_guard(self):
+        se.check_coupled_inputs(list(self.ings.values()))
+
+    def test_sum_lo_above_one_rejected(self):
+        path = write_variant(overfull_beef)
+        validate_csv(path)  # still a valid v1 CSV
+        with self.assertRaisesRegex(ValueError, "coupled box empty"):
+            se.check_coupled_inputs(se.load_ingredients(path))
+        with self.assertRaisesRegex(ValueError, "coupled box empty"):
+            se.run_pipeline_phase4(path, Path(_TMP.name) / "P4_bad.lean")
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase4Pipeline(unittest.TestCase):
+    def test_coupled_numbers_exact(self):
+        out = se.run_pipeline_phase4(GOOD_CSV, Path(_TMP.name) / "P4_n.lean")
+        self.assertEqual(out["coupled_obj"], Fraction(2319860921, 650000000))
+        self.assertEqual(out["por"], Fraction(24513357, 50000000))
+        self.assertEqual(out["saving"], Fraction(1719064309, 10504000000))
+        self.assertEqual(out["robust_obj"] - out["coupled_obj"], out["saving"])
+        self.assertEqual(sum(out["coupled_x"]), 1)
+
+    def test_separation_and_corner(self):
+        out = se.run_pipeline_phase4(GOOD_CSV, Path(_TMP.name) / "P4_s.lean")
+        self.assertEqual(out["v1_failed_rows"], [13])
+        self.assertTrue(out["corner_over"])
+        self.assertFalse(all(se.mass_closed(c) for c in out["corner_lot"]))
+        self.assertGreater(sum(out["ray"]), 0)
+
+    def test_phase4_emitted_file_matches_committed(self):
+        out_path = Path(_TMP.name) / "Phase4Witnesses_check.lean"
+        se.run_pipeline_phase4(GOOD_CSV, out_path)
+        committed = REPO / "RobustFormulation" / "Phase4Witnesses.lean"
+        text = out_path.read_text(encoding="utf-8")
+        self.assertEqual(text, committed.read_text(encoding="utf-8"))
+        self.assertNotIn("sorry", text)
+        self.assertNotIn("native_decide", text)
+
+    def test_v1_output_unchanged_by_phase4(self):
+        out_path = Path(_TMP.name) / "Witnesses_after_p4.lean"
+        se.run_pipeline_phase4(GOOD_CSV, Path(_TMP.name) / "P4_x.lean")
+        se.run_pipeline(GOOD_CSV, out_path)
+        committed = REPO / "RobustFormulation" / "Witnesses.lean"
+        self.assertEqual(out_path.read_text(encoding="utf-8"), committed.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
