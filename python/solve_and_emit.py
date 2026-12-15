@@ -2621,8 +2621,11 @@ CPG_M = 20
 
 @dataclass(frozen=True)
 class CpgIngredient:
-    """Mirror of Lean `CpgIngredient` plus the CSV nominal composition."""
+    """Mirror of Lean `CpgIngredient` plus the CSV nominal composition. Manual `__slots__`
+    (Python 3.9 has no `slots=True`): no live `__dict__`, so `vars()` raises `TypeError`."""
 
+    __slots__ = ("name", "role", "comp", "residual", "sodium", "cost", "nominal", "residual_nom",
+                 "sodium_nom")
     name: str
     role: str  # CSV role spelling
     comp: tuple  # seven (lo, hi) intervals, CPG_FIELDS order
@@ -2636,8 +2639,9 @@ class CpgIngredient:
 
 @dataclass(frozen=True)
 class CpgLabel:
-    """Mirror of Lean `CpgLabel` (serving g; kcal; g; g; g; g; mg)."""
+    """Mirror of Lean `CpgLabel` (serving g; kcal; g; g; g; g; mg). Manual `__slots__`."""
 
+    __slots__ = ("serving", "calories", "total_fat", "sat_fat", "fiber", "protein", "sodium_mg")
     serving: Fraction
     calories: Fraction
     total_fat: Fraction
@@ -2649,8 +2653,11 @@ class CpgLabel:
 
 @dataclass(frozen=True)
 class CpgLimits:
-    """Mirror of Lean `CpgLimits`."""
+    """Mirror of Lean `CpgLimits`. Manual `__slots__`."""
 
+    __slots__ = ("label", "min_grain", "max_insol", "min_cocoa", "min_nut", "min_binder", "min_salt",
+                 "max_salt", "min_moisture", "max_moisture", "max_fat_claim_g", "min_high_fiber_g",
+                 "max_low_sodium_mg")
     label: CpgLabel
     min_grain: Fraction
     max_insol: Fraction
@@ -2790,7 +2797,12 @@ def validate_cpg_csv(csv_path: Path) -> list[dict[str, str]]:
     (seven coordinates + residual_nom == 1), sodium inside the ash (sodium_max <= residual_min)
     and a non-empty slab (Lean `checkSlabBoxValid` with sumLo = 1 - residual_max,
     sumHi = 1 - residual_min). Every number becomes an exact `Fraction` before any comparison or
-    sum, so the result never depends on the `decimal` context precision."""
+    sum, so the result never depends on the `decimal` context precision.
+
+    Schema: exactly `CPG_HEADERS` plus an optional `notes` column; no surplus cells. Identifier
+    boundary: this ingestion rejects every Unicode control/format character (`Cc`, `Cf`) and
+    invisible or separator-only names and detects NFC duplicates, whereas Lean `cpgTrimName` only
+    trims ASCII `Char.isWhitespace` (space, tab, CR, LF) so that it reduces in the kernel."""
     if not csv_path.exists():
         raise FileNotFoundError(f"CPG CSV not found: {csv_path}")
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
@@ -2803,12 +2815,18 @@ def validate_cpg_csv(csv_path: Path) -> list[dict[str, str]]:
     missing = [h for h in CPG_HEADERS if h not in names]
     if missing:
         raise ValueError(f"CPG CSV header is missing column(s) {missing}: {csv_path}")
+    extra = [h for h in names if h not in CPG_HEADERS and h != "notes"]
+    if extra:
+        raise ValueError(f"CPG CSV header has unknown column(s) {extra}: {csv_path}")
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
     errors, seen = [], {}
     if not rows:
         errors.append("no ingredient rows")
     for idx, row in enumerate(rows, start=2):
+        if None in row:
+            errors.append(f"Row {idx}: surplus data cell(s) beyond the header")
+            continue
         raw_name = row.get("ingredient") or ""
         name = raw_name.strip()
         key = unicodedata.normalize("NFC", name)
@@ -2816,8 +2834,10 @@ def validate_cpg_csv(csv_path: Path) -> list[dict[str, str]]:
             errors.append(f"Row {idx}: empty ingredient name")
         elif raw_name != name:
             errors.append(f"Row {idx} ({name!r}): leading or trailing whitespace in name")
-        elif any(ch in '"\\' or ord(ch) < 32 or ord(ch) == 127 for ch in name):
-            errors.append(f"Row {idx} ({name!r}): quote, backslash or control character in name")
+        elif any(ch in '"\\' or unicodedata.category(ch) in ("Cc", "Cf") for ch in name):
+            errors.append(f"Row {idx} ({name!r}): quote, backslash, control or format character in name")
+        elif all(unicodedata.category(ch)[0] in ("C", "Z") for ch in name):
+            errors.append(f"Row {idx} ({name!r}): invisible or separator-only name")
         elif key in seen:
             errors.append(f"Row {idx} ({name!r}): duplicate ingredient name (first on row {seen[key]})")
         else:
@@ -2866,27 +2886,59 @@ def load_cpg_ingredients(csv_path: Path) -> list[CpgIngredient]:
     return out
 
 
+def cpg_interval_valid(iv) -> bool:
+    """A two-element unit interval `0 <= lo <= hi <= 1`; never raises on a wrong arity."""
+    return isinstance(iv, (tuple, list)) and len(iv) == 2 and unit_interval(iv)
+
+
+def cpg_ingredient_shape_valid(s) -> bool:
+    """Structural guard (P7-01): a `CpgIngredient` with a known role, exactly seven coordinate
+    intervals and two-element residual and sodium intervals. Lean's seven-field `CpgComp` has no
+    eighth (or missing sixth) coordinate, so Python must not truncate with `zip`."""
+    return (isinstance(s, CpgIngredient) and isinstance(s.role, str) and s.role in CPG_ROLES
+            and isinstance(s.comp, (tuple, list)) and len(s.comp) == 7
+            and all(cpg_interval_valid(iv) for iv in s.comp)
+            and cpg_interval_valid(s.residual) and cpg_interval_valid(s.sodium))
+
+
 def cpg_slab(s: CpgIngredient):
-    """(lo, hi, sumLo, sumHi) of Lean `CpgIngredient.toSlabBox`."""
-    return ([iv[0] for iv in s.comp], [iv[1] for iv in s.comp], 1 - s.residual[1], 1 - s.residual[0])
+    """(lo, hi, sumLo, sumHi) of Lean `CpgIngredient.toSlabBox`. Raises ValueError unless there
+    are exactly seven coordinates and every interval has two ends."""
+    comp = s.comp
+    if not isinstance(comp, (tuple, list)) or len(comp) != 7:
+        raise ValueError(f"CPG ingredient {s.name!r} must have exactly 7 coordinate intervals")
+    for iv in (*comp, s.residual):
+        if not isinstance(iv, (tuple, list)) or len(iv) != 2:
+            raise ValueError(f"CPG ingredient {s.name!r} has an interval without two ends")
+    return ([iv[0] for iv in comp], [iv[1] for iv in comp], 1 - s.residual[1], 1 - s.residual[0])
+
+
+def cpg_coeff(k) -> list:
+    """A seven-coordinate linear functional; raises ValueError on any other length."""
+    k = list(k)
+    if len(k) != 7:
+        raise ValueError(f"CPG functional must have 7 coefficients, got {len(k)}")
+    return k
 
 
 def g_slab_upper(k, s: CpgIngredient) -> Fraction:
+    k = cpg_coeff(k)
     lo, hi, s_lo, s_hi = cpg_slab(s)
-    return slab_upper_vec(list(k), lo, hi, s_lo, s_hi)
+    return slab_upper_vec(k, lo, hi, s_lo, s_hi)
 
 
 def g_slab_lower(k, s: CpgIngredient) -> Fraction:
-    return -g_slab_upper([-v for v in k], s)
+    return -g_slab_upper([-v for v in cpg_coeff(k)], s)
 
 
 def g_box_upper(k, s: CpgIngredient) -> Fraction:
+    k = cpg_coeff(k)
     lo, hi, _, _ = cpg_slab(s)
-    return box_upper(list(k), lo, hi)
+    return box_upper(k, lo, hi)
 
 
 def g_box_lower(k, s: CpgIngredient) -> Fraction:
-    return -g_box_upper([-v for v in k], s)
+    return -g_box_upper([-v for v in cpg_coeff(k)], s)
 
 
 def is_exact_grid_step(q, step) -> bool:
@@ -2915,6 +2967,108 @@ def cpg_label_valid(lbl: CpgLabel) -> bool:
             and gram(v[5]) and na(v[6]))
 
 
+def _band(v, lo, hi) -> bool:
+    return lo <= v < hi
+
+
+def cpg_calories_matches_rep(v, d) -> bool:
+    """Lean `cpgCaloriesMatchesRep`: 21 CFR 101.9(c)(1) half-up rounding of `v` kcal gives `d`."""
+    v, d = Fraction(v), Fraction(d)
+    on = d == 0 or (5 <= d <= 50 and is_exact_grid_step(d, 5)) or (d > 50 and is_exact_grid_step(d, 10))
+    if not on:
+        return False
+    if d == 0:
+        return _band(v, 0, 5)
+    if d == 5:
+        return _band(v, 5, Fraction(15, 2))
+    if d < 50:
+        return _band(v, d - Fraction(5, 2), d + Fraction(5, 2))
+    if d == 50:
+        return _band(v, Fraction(95, 2), 55)
+    return _band(v, d - 5, d + 5)
+
+
+def cpg_fat_matches_rep(v, d) -> bool:
+    """Lean `cpgFatMatchesRep`: 101.9(c)(2) rounding (0 below 0.5 g, 0.5 g steps to 5 g, then 1 g)."""
+    v, d = Fraction(v), Fraction(d)
+    on = (d == 0 or (Fraction(1, 2) <= d <= 5 and is_exact_grid_step(d, Fraction(1, 2)))
+          or (d > 5 and is_exact_grid_step(d, 1)))
+    if not on:
+        return False
+    if d == 0:
+        return _band(v, 0, Fraction(1, 2))
+    if d == Fraction(1, 2):
+        return _band(v, Fraction(1, 2), Fraction(3, 4))
+    if d < 5:
+        return _band(v, d - Fraction(1, 4), d + Fraction(1, 4))
+    if d == 5:
+        return _band(v, Fraction(19, 4), Fraction(11, 2))
+    return _band(v, d - Fraction(1, 2), d + Fraction(1, 2))
+
+
+def cpg_gram_matches_rep(v, d) -> bool:
+    """Lean `cpgGramMatchesRep` (fiber, protein; 101.9(c)(6)-(7)). `[1/2, 1)` g is declared as
+    "less than 1 g" text, which no numeric `d` matches."""
+    v, d = Fraction(v), Fraction(d)
+    if not (d == 0 or (d >= 1 and is_exact_grid_step(d, 1))):
+        return False
+    if d == 0:
+        return _band(v, 0, Fraction(1, 2))
+    if d == 1:
+        return _band(v, 1, Fraction(3, 2))
+    return _band(v, d - Fraction(1, 2), d + Fraction(1, 2))
+
+
+def cpg_sodium_matches_rep(v, d) -> bool:
+    """Lean `cpgSodiumMatchesRep`: 101.9(c)(4) rounding (0 below 5 mg, 5 mg steps to 140, then 10)."""
+    v, d = Fraction(v), Fraction(d)
+    on = d == 0 or (5 <= d <= 140 and is_exact_grid_step(d, 5)) or (d > 140 and is_exact_grid_step(d, 10))
+    if not on:
+        return False
+    if d == 0:
+        return _band(v, 0, 5)
+    if d == 5:
+        return _band(v, 5, Fraction(15, 2))
+    if d < 140:
+        return _band(v, d - Fraction(5, 2), d + Fraction(5, 2))
+    if d == 140:
+        return _band(v, Fraction(275, 2), 145)
+    return _band(v, d - 5, d + 5)
+
+
+def cpg_rep_values(lbl: CpgLabel, xs, comps, nas) -> dict:
+    """Per-serving representative quantities of a realization: weights `xs`, lots `comps`
+    (seven fractions each), sodium fractions `nas` (Lean `gRealSum` / `gNaSum`)."""
+    xs, comps, nas = [Fraction(x) for x in xs], [tuple(c) for c in comps], [Fraction(n) for n in nas]
+    if not (len(xs) == len(comps) == len(nas)) or any(len(c) != 7 for c in comps):
+        raise ValueError("weights, lots and sodium contents must align, with 7 fractions per lot")
+    s = Fraction(lbl.serving)
+
+    def real(k):
+        return s * sum((x * dot(list(k), list(c)) for x, c in zip(xs, comps)), Fraction(0))
+    return {"kcal": real(CPG_K["kcal"]), "fat": real(CPG_K["fat"]), "sfat": real(CPG_K["sfat"]),
+            "fib": real(CPG_K["fib"]), "prot": real(CPG_K["prot"]),
+            "na": 1000 * s * sum((x * n for x, n in zip(xs, nas)), Fraction(0))}
+
+
+def cpg_rep_rounding_failures(lbl: CpgLabel, ings, xs, comps, nas) -> list[str]:
+    """Mirror of Lean `checkCpgRepRounding`: the nutrients whose representative per-serving value
+    does not round (21 CFR 101.9(c) half-up) to the declared value; `"label"` first if the label
+    is off the grid. `ings` must align with `xs` (the lots `comps` realize them)."""
+    if len(list(ings)) != len(list(xs)):
+        raise ValueError("ingredients and weights must align")
+    v = cpg_rep_values(lbl, xs, comps, nas)
+    out = [] if cpg_label_valid(lbl) else ["label"]
+    checks = (("kcal", cpg_calories_matches_rep, lbl.calories), ("fat", cpg_fat_matches_rep, lbl.total_fat),
+              ("sfat", cpg_fat_matches_rep, lbl.sat_fat), ("fib", cpg_gram_matches_rep, lbl.fiber),
+              ("prot", cpg_gram_matches_rep, lbl.protein), ("na", cpg_sodium_matches_rep, lbl.sodium_mg))
+    return out + [name for name, fn, d in checks if not fn(v[name], d)]
+
+
+def cpg_rep_rounding_valid(lbl: CpgLabel, ings, xs, comps, nas) -> bool:
+    return not cpg_rep_rounding_failures(lbl, ings, xs, comps, nas)
+
+
 def cpg_limits_valid(lim: CpgLimits) -> bool:
     """Lean `checkCpgLimitsValid`."""
     unit = (lim.min_grain, lim.max_insol, lim.min_cocoa, lim.min_nut, lim.min_binder, lim.min_salt,
@@ -2932,8 +3086,9 @@ def cpg_trim(name: str) -> str:
 
 def cpg_line_valid(s: CpgIngredient) -> bool:
     """Lean `checkCpgIngredientValid` (weight sign is checked on the blend). A role outside
-    `CPG_ROLES` has no Lean constructor and is rejected first."""
-    if not isinstance(s.role, str) or s.role not in CPG_ROLES:
+    `CPG_ROLES` has no Lean constructor and is rejected first; so is any ingredient whose
+    shape is not seven two-ended coordinate intervals plus residual and sodium (P7-01)."""
+    if not cpg_ingredient_shape_valid(s):
         return False
     lo, hi, s_lo, s_hi = cpg_slab(s)
     return (bool(cpg_trim(s.name)) and s.cost >= 0
@@ -3004,7 +3159,16 @@ def build_cpg_lp(lim: CpgLimits, ings, box: bool = False) -> LP:
 
 
 def nominal_cpg(s: CpgIngredient) -> CpgIngredient:
-    """Lean `nominalCpgIngredient`: point boxes at nominal, residual 1 - sum, sodium nominal."""
+    """Lean `nominalCpgIngredient`: point boxes at nominal, residual 1 - sum, sodium nominal.
+    Raises ValueError unless there are seven nominal fractions in [0, 1] with sum <= 1 and a
+    sodium nominal in [0, 1]."""
+    nom = s.nominal
+    if not (isinstance(nom, (tuple, list)) and len(nom) == 7):
+        raise ValueError(f"CPG ingredient {s.name!r} must have exactly 7 nominal fractions")
+    if any(not 0 <= Fraction(v) <= 1 for v in nom) or sum((Fraction(v) for v in nom), Fraction(0)) > 1:
+        raise ValueError(f"CPG ingredient {s.name!r} has nominal fractions outside [0, 1] or sum > 1")
+    if not (isinstance(s.sodium_nom, (Fraction, int)) and 0 <= s.sodium_nom <= 1):
+        raise ValueError(f"CPG ingredient {s.name!r} has a sodium nominal outside [0, 1]")
     rn = 1 - sum(s.nominal, Fraction(0))
     return replace(s, comp=tuple((v, v) for v in s.nominal), residual=(rn, rn),
                    sodium=(s.sodium_nom, s.sodium_nom))
@@ -3186,11 +3350,20 @@ def run_pipeline_phase7(csv_path: Path, emit: Path) -> dict:
         "d1_failed": "[" + ", ".join(str(i) for i in d_failed[0]) + "]",
         "d2_failed": "[" + ", ".join(str(i) for i in d_failed[1]) + "]",
     }
-    text = LEAN_TEMPLATE_P7
-    for k, v in tok.items():
-        text = text.replace(f"@@{k}@@", str(v))
-    if "@@" in text:
-        raise ValueError("unreplaced template token")
+    import re
+    if tuple(ings) == FROZEN_CPG_INGREDIENTS:
+        tok["provenance"] = "data/cpg_bar_ingredients.csv"
+    else:
+        tok["provenance"] = (f"{csv_path.name} (CUSTOM CSV, differs from FROZEN_CPG_INGREDIENTS; "
+                             "bars7 reflects caller inputs, not the frozen benchmark)")
+    pattern = re.compile(r"@@([a-z0-9_]+)@@")
+    placeholders = set(pattern.findall(LEAN_TEMPLATE_P7))
+    if placeholders != set(tok):
+        raise ValueError(f"template/token mismatch: missing {sorted(placeholders - set(tok))}, "
+                         f"unused {sorted(set(tok) - placeholders)}")
+    # Single pass over the template only: substituted text (e.g. a name containing `@@x@@`)
+    # is never rescanned.
+    text = pattern.sub(lambda m: str(tok[m.group(1)]), LEAN_TEMPLATE_P7)
     with emit.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
     return {"nominal_obj": nom.obj, "box_obj": boxc.obj, "slab_obj": slab.obj, "slab_x": slab.x,
@@ -3202,13 +3375,20 @@ def run_pipeline_phase7(csv_path: Path, emit: Path) -> dict:
             "slab_fiber": slab_fiber, "case_c_ray": c_ray, "case_d_failed_rows": d_failed}
 
 
-LEAN_TEMPLATE_P7 = """-- GENERATED by python/solve_and_emit.py --emit-phase7 from data/cpg_bar_ingredients.csv.
+LEAN_TEMPLATE_P7 = """-- GENERATED by python/solve_and_emit.py --emit-phase7 from @@provenance@@.
 -- Do not edit by hand. Phase 7 (SPEC.md §10): a cold-pressed 40 g grain bar labeled under
 -- 21 CFR 101.9 (rounding grid, Class I/II tolerances, 120% caps), 101.12 (RACC 40 g), 101.54(b)
 -- High Fiber, 101.54(d)(1) disclosure-free fat, 101.61(b)(4) Low Sodium and 101.13(h)(1), on the
 -- untouched SlabCore. Every ingredient lot has seven disjoint fractions closed by a residual ash
 -- interval, with sodium inside the ash. `Lcpg` is the modeled baseline (statutory rows plus house
 -- role specs). COA intervals in data/cpg_bar_ingredients.csv are synthetic benchmark assumptions.
+-- `Lcpg` declares a synthetic enforcement-tolerance challenge (101.9(g)(4)-(5)), not a
+-- representative Nutrition Facts panel: the nominal sheet rounds (101.9(c), half-up) to
+-- 120 kcal, 2.5 g fat, 0.5 g sat fat, 7 g fiber, 4 g protein, 95 mg sodium
+-- (`checkCpgRepRounding`, Phase7Regressions `Phase7Gate3`). Claims are modeled for the 40 g
+-- grain-bar RACC only (no small-RACC per-50 g clauses). Fiber fractions are compositional, not
+-- FDA dietary-fiber eligibility; protein is Class II and indigenous, with no PDCAAS; the
+-- disclosure check covers fat, saturated fat and sodium, not cholesterol.
 -- Trusted, not proved: supplier COA honesty and identity, AOAC composite variance (101.9(g)(2)),
 -- bake loss (cold-pressed, yield 1), sugars, cholesterol, trans fat, micronutrients, PDCAAS,
 -- allergens, net-weight checkweighing, and real scale delivery outside the declared box.
@@ -3341,7 +3521,10 @@ theorem batch_exact_domain :
     modeled baseline. The binding margin is thin: the worst weighing below (`batchWorstMass`)
     gives `@@worst@@` g protein per 40 g bar against the Class II floor `16/5` g, a margin of
     `@@worst_margin@@` g ≈ 0.368 mg per bar, so delivery outside the declared box can fail.
-    Scale calibration, process losses and lab variance are trusted, not modeled. -/
+    Out-of-box sensitivity: moving almond butter alone a further `23/475` kg ≈ 48.421 g below
+    that vertex reaches exactly `16/5` g (48 g still passes, 49 g fails; Phase7Gate3
+    `batch_protein_eq_23_475`). Homogeneous mixing, scale calibration, zero process loss and lab
+    variance are trusted, not modeled. -/
 theorem cpg_batch_sound :
     ∀ m : Vec, (∀ j < bars7.length, 0 ≤ m j ∧
         Vec.ofList cpgBatchSheet j - defaultCpgScale.batchMassKg * Vec.ofList defaultCpgScale.taus j ≤ m j ∧
@@ -3364,11 +3547,13 @@ theorem batch_protein_margin : (@@worst@@ : Rat) - 16/5 = @@worst_margin@@ := by
 
 /-! ## Frozen batch sheet (Tier 3): bound to `Lcpg`, `bars7`, `defaultCpgScale` -/
 
-/-- Only the frozen benchmark ingredients and limits, on the designated scale and the 0.1 kg
-    grid; ingredient identity behind `bars7` remains a trusted input. -/
+/-- Tier 3: certifies **any** valid 0.1 kg-grid 500 kg batch sheet over the frozen ingredients
+    `bars7`, with `Lcpg` and `defaultCpgScale`; it is not equality to the single vector
+    `cpgBatchSheet`. Ingredient identity behind `bars7` remains a trusted input. -/
 def checkFrozenCpgBatchSheet (masses : List Rat) : Bool :=
   decide (masses.length = 7) && checkDesignatedCpgBatch Lcpg bars7 defaultCpgScale masses
 
+/-- Verdict form of `checkFrozenCpgBatchSheet` (any valid sheet over `bars7`, not one vector). -/
 def evaluateFrozenCpgBatchSheet (masses : List Rat) : Verdict :=
   evaluateDesignatedCpgBatch Lcpg bars7 defaultCpgScale masses
 
@@ -3394,7 +3579,9 @@ theorem evaluateFrozenCpgBatchSheet_verified_sound {masses : List Rat}
 
 /-! ## Case B1: the High Fiber rounding trap -/
 
-/-- Fiber declared as 0 g so only the 101.54(b) High Fiber row binds. -/
+/-- **Diagnostic LP toggle only.** Fiber declared as 0 g so only the 101.54(b) High Fiber row
+    binds; this is not a truthful 0 g label (`checkCpgRepRounding` rejects it, Phase7Gate3
+    `caseB1_rep_rounding_false`). -/
 def LcaseB1 : CpgLimits := { Lcpg with label := { Lcpg.label with declFiber := 0 } }
 /-- Nominal optimum under `LcaseB1`: $@@b1_float@@/kg. -/
 def caseB1Cert : PrimalDualCert := @@b1@@

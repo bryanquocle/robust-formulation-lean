@@ -1240,5 +1240,170 @@ class Phase7Pipeline(unittest.TestCase):
             self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
 
 
+def write_cpg_text(edit) -> Path:
+    text = CPG_CSV.read_text(encoding="utf-8")
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"cpg_text_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(edit(text))
+    return tmp
+
+
+F = Fraction
+CPG_RISKY = [F(2904, 10), F(173, 10), F(393, 10), F(288, 10), F(106, 10), F(111), F(26, 10)]
+CPG_MISS = [F(2899, 10), F(178, 10), F(398, 10), F(283, 10), F(101, 10), F(1115, 10), F(265, 100)]
+CPG_LOW_LOTS = (
+    ((F(53, 1000), F(3, 250), F(14, 125), F(147, 250), F(1, 25), F(3, 50), F(23, 200)), F(1, 10000)),
+    ((0, 0, 0, F(2, 25), F(43, 50), 0, F(9, 200)), F(1, 2000)),
+    ((0, 0, F(1, 100), F(1, 25), F(1, 50), F(21, 25), F(13, 200)), F(1, 2500)),
+    ((F(1, 20), F(9, 100), F(17, 100), F(51, 200), F(7, 100), F(53, 200), F(9, 200)), F(1, 5000)),
+    ((F(99, 200), F(9, 200), F(7, 40), F(1, 8), F(3, 200), F(17, 200), F(3, 100)), F(1, 5000)),
+    ((0, 0, F(1, 200), F(39, 50), 0, 0, F(41, 200)), F(1, 1250)),
+    ((0, 0, 0, 0, 0, 0, F(1, 200)), F(39, 100)),
+)
+REP_PANEL = se.CpgLabel(F(40), F(120), F(5, 2), F(1, 2), F(7), F(4), F(95))
+
+
+class Phase7Gate3(unittest.TestCase):
+    """Phase 7 Gate 3 remediation (audits/phase-7/Phase7-Claude-Remediation.md, Tracks A-C)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = se.load_cpg_ingredients(CPG_CSV)
+        cls.L = se.DEFAULT_CPG_LIMITS
+        cls.B = list(se.CPG_BATCH_SHEET)
+
+    # P7-01 / P7-G02 ----------------------------------------------------------
+    def test_p701_shape_guards(self):
+        L, S = self.L, self.S
+        salt8 = replace(S[6], comp=S[6].comp + ((F(0), F(0)),))
+        inulin6 = replace(S[1], comp=S[1].comp[:6])
+        for ss in (S[:6] + [salt8], [S[0], inulin6] + S[2:]):
+            self.assertFalse(se.cpg_line_valid(ss[6] if ss[6] is salt8 else ss[1]))
+            self.assertFalse(se.check_cpg_batch(L, ss, CPG_RISKY))
+            self.assertFalse(se.check_designated_cpg_batch(L, ss, CPG_RISKY))
+            self.assertFalse(se.check_frozen_cpg_batch_sheet(ss, CPG_RISKY))
+            with self.assertRaises(ValueError):
+                se.build_cpg_lp(L, ss)
+            with self.assertRaises(ValueError):
+                se.build_cpg_scale_lp(L, ss, se.DEFAULT_CPG_TAUS)
+            with self.assertRaises(ValueError):
+                se.cpg_batch_failures(L, ss, CPG_RISKY)
+        with self.assertRaises(ValueError):
+            se.cpg_slab(salt8)
+
+    def test_p701_real_row15_miss_preserved(self):
+        self.assertEqual(se.cpg_batch_failures(self.L, self.S, CPG_RISKY), [15])
+        self.assertFalse(se.check_frozen_cpg_batch_sheet(self.S, CPG_RISKY))
+        self.assertTrue(all(abs(a - b) <= 500 * t
+                            for a, b, t in zip(CPG_RISKY, CPG_MISS, se.DEFAULT_CPG_TAUS)))
+        xs = [m / sum(CPG_MISS) for m in CPG_MISS]
+        v = se.cpg_rep_values(se.DEFAULT_CPG_LABEL, xs, [c for c, _ in CPG_LOW_LOTS],
+                              [n for _, n in CPG_LOW_LOTS])
+        self.assertEqual(v["prot"], F(800056, 250025))
+        self.assertLess(v["prot"], F(16, 5))
+
+    def test_p7g02_interval_arity_no_crash(self):
+        oats = self.S[0]
+        bad = [replace(oats, residual=(F(0),)), replace(oats, residual=(F(0), F(1, 50), F(1, 40))),
+               replace(oats, sodium=(F(0),)), replace(oats, comp=((F(0),),) + oats.comp[1:]),
+               replace(oats, comp=((F(0), F(0), F(0)),) + oats.comp[1:]), replace(oats, comp=None)]
+        for s in bad:
+            self.assertFalse(se.cpg_line_valid(s))
+        with self.assertRaises(ValueError):
+            se.nominal_cpg(replace(oats, nominal=oats.nominal[:6]))
+        with self.assertRaises(ValueError):
+            se.nominal_cpg(replace(oats, nominal=(F(2),) + oats.nominal[1:]))
+        with self.assertRaises(ValueError):
+            se.nominal_cpg(replace(oats, sodium_nom=F(-1)))
+        for k in ((1,) * 5, (1,) * 9):
+            for fn in (se.g_slab_upper, se.g_slab_lower, se.g_box_upper, se.g_box_lower):
+                with self.assertRaises(ValueError):
+                    fn(k, oats)
+        self.assertEqual(se.g_slab_upper(se.CPG_K["prot"], oats), F(21, 125))
+
+    # P7-05 -------------------------------------------------------------------
+    def test_p705_no_live_dict(self):
+        for obj in (se.DEFAULT_CPG_LABEL, se.DEFAULT_CPG_LIMITS, se.FROZEN_CPG_INGREDIENTS[0]):
+            with self.assertRaises(TypeError):
+                vars(obj)
+            self.assertFalse(hasattr(obj, "__dict__"))
+        lab = replace(se.DEFAULT_CPG_LABEL, calories=F(110))
+        self.assertEqual(lab.calories, 110)
+        self.assertEqual(se.DEFAULT_CPG_LABEL.calories, 120)
+        lim = replace(se.DEFAULT_CPG_LIMITS, min_grain=F(39, 100))
+        self.assertNotEqual(lim, se.DEFAULT_CPG_LIMITS)
+        self.assertEqual(replace(self.S[0]), se.FROZEN_CPG_INGREDIENTS[0])
+        self.assertEqual(hash(se.DEFAULT_CPG_LIMITS), hash(replace(se.DEFAULT_CPG_LIMITS)))
+
+    # P7-02a / P7-02b ---------------------------------------------------------
+    def test_p702_representative_rounding(self):
+        S = self.S
+        xs = [m / 500 for m in self.B]
+        comps, nas = [s.nominal for s in S], [s.sodium_nom for s in S]
+        v = se.cpg_rep_values(se.DEFAULT_CPG_LABEL, xs, comps, nas)
+        self.assertEqual((v["kcal"], v["fat"], v["sfat"], v["fib"], v["prot"], v["na"]),
+                         (F(621319, 5000), F(57279, 25000), F(8202, 15625), F(35379, 5000),
+                          F(249817, 62500), F(11641, 125)))
+        self.assertEqual(se.cpg_rep_rounding_failures(se.DEFAULT_CPG_LABEL, S, xs, comps, nas),
+                         ["sfat", "fib", "na"])
+        self.assertTrue(se.cpg_rep_rounding_valid(REP_PANEL, S, xs, comps, nas))
+        b1_x = [F(48333, 76000), F(0), F(1019, 15200), F(1, 20), F(1, 50), F(11, 50), F(7, 1000)]
+        b1_label = replace(se.DEFAULT_CPG_LABEL, fiber=F(0))
+        self.assertIn("fib", se.cpg_rep_rounding_failures(b1_label, S, b1_x, comps, nas))
+        self.assertFalse(se.cpg_rep_rounding_valid(b1_label, S, b1_x, comps, nas))
+        self.assertEqual(se.cpg_rep_rounding_failures(
+            replace(REP_PANEL, sat_fat=F(3)), S, xs, comps, nas)[0], "label")
+
+    def test_p702_band_edges(self):
+        self.assertTrue(se.cpg_calories_matches_rep(115, 120))
+        self.assertFalse(se.cpg_calories_matches_rep(125, 120))
+        self.assertTrue(se.cpg_calories_matches_rep(F(95, 2), 50))
+        self.assertTrue(se.cpg_calories_matches_rep(F(109, 2), 50))
+        self.assertTrue(se.cpg_fat_matches_rep(F(1, 2), F(1, 2)))
+        self.assertFalse(se.cpg_fat_matches_rep(F(3, 4), F(1, 2)))
+        self.assertFalse(se.cpg_gram_matches_rep(F(3, 4), 1))
+        self.assertFalse(se.cpg_gram_matches_rep(F(3, 4), 0))
+        self.assertTrue(se.cpg_sodium_matches_rep(F(275, 2), 140))
+        self.assertFalse(se.cpg_sodium_matches_rep(145, 140))
+        self.assertTrue(se.cpg_sodium_matches_rep(145, 150))
+
+    # P7-07a / P7-07b ---------------------------------------------------------
+    def test_p707_strict_schema_and_unicode(self):
+        variants = {
+            "extra header": lambda t: t.replace(",notes\n", ",notes,extra\n", 1),
+            "surplus cell": lambda t: t.replace("Synthetic rolled oats crop-year COA bounds",
+                                                "Synthetic rolled oats,surplus", 1),
+        }
+        for name, edit in variants.items():
+            with self.assertRaises(ValueError, msg=name):
+                se.validate_cpg_csv(write_cpg_text(edit))
+        for bad in ("\u200b", "rolled\u200boats", "rolled\u0081oats", "\u00a0", "\u2028"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.validate_cpg_csv(write_cpg_variant(set_field(0, "ingredient", bad)))
+        se.validate_cpg_csv(CPG_CSV)
+        se.validate_cpg_csv(write_cpg_variant(set_field(0, "ingredient", "avoine_\u00e9")))
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase7Gate3Pipeline(unittest.TestCase):
+    """P7-04 / P7-G01: single-pass template substitution and custom provenance."""
+
+    def test_p704_literal_identifiers_and_provenance(self):
+        for name in ("lot_@@nominal_float@@", "lot_@@foo@@"):
+            csv_path = write_cpg_variant(set_field(0, "ingredient", name))
+            out = Path(_TMP.name) / f"p704_{write_variant.count}.lean"
+            se.run_pipeline_phase7(csv_path, out)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn(f'⟨"{name}", .grainBase', text)
+            self.assertIn("CUSTOM CSV, differs from FROZEN_CPG_INGREDIENTS", text)
+            self.assertNotIn("from data/cpg_bar_ingredients.csv.", text.splitlines()[0])
+        canon = Path(_TMP.name) / "p704_canon.lean"
+        se.run_pipeline_phase7(CPG_CSV, canon)
+        self.assertEqual(canon.read_bytes(),
+                         (REPO / "RobustFormulation" / "Phase7Witnesses.lean").read_bytes())
+        self.assertNotIn("CUSTOM CSV", canon.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

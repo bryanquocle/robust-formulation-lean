@@ -5,6 +5,13 @@
 -- untouched SlabCore. Every ingredient lot has seven disjoint fractions closed by a residual ash
 -- interval, with sodium inside the ash. `Lcpg` is the modeled baseline (statutory rows plus house
 -- role specs). COA intervals in data/cpg_bar_ingredients.csv are synthetic benchmark assumptions.
+-- `Lcpg` declares a synthetic enforcement-tolerance challenge (101.9(g)(4)-(5)), not a
+-- representative Nutrition Facts panel: the nominal sheet rounds (101.9(c), half-up) to
+-- 120 kcal, 2.5 g fat, 0.5 g sat fat, 7 g fiber, 4 g protein, 95 mg sodium
+-- (`checkCpgRepRounding`, Phase7Regressions `Phase7Gate3`). Claims are modeled for the 40 g
+-- grain-bar RACC only (no small-RACC per-50 g clauses). Fiber fractions are compositional, not
+-- FDA dietary-fiber eligibility; protein is Class II and indigenous, with no PDCAAS; the
+-- disclosure check covers fat, saturated fat and sodium, not cholesterol.
 -- Trusted, not proved: supplier COA honesty and identity, AOAC composite variance (101.9(g)(2)),
 -- bake loss (cold-pressed, yield 1), sugars, cholesterol, trans fat, micronutrients, PDCAAS,
 -- allergens, net-weight checkweighing, and real scale delivery outside the declared box.
@@ -149,7 +156,10 @@ theorem batch_exact_domain :
     modeled baseline. The binding margin is thin: the worst weighing below (`batchWorstMass`)
     gives `(800172/250025)` g protein per 40 g bar against the Class II floor `16/5` g, a margin of
     `(92/250025)` g ≈ 0.368 mg per bar, so delivery outside the declared box can fail.
-    Scale calibration, process losses and lab variance are trusted, not modeled. -/
+    Out-of-box sensitivity: moving almond butter alone a further `23/475` kg ≈ 48.421 g below
+    that vertex reaches exactly `16/5` g (48 g still passes, 49 g fails; Phase7Gate3
+    `batch_protein_eq_23_475`). Homogeneous mixing, scale calibration, zero process loss and lab
+    variance are trusted, not modeled. -/
 theorem cpg_batch_sound :
     ∀ m : Vec, (∀ j < bars7.length, 0 ≤ m j ∧
         Vec.ofList cpgBatchSheet j - defaultCpgScale.batchMassKg * Vec.ofList defaultCpgScale.taus j ≤ m j ∧
@@ -172,11 +182,13 @@ theorem batch_protein_margin : ((800172/250025) : Rat) - 16/5 = (92/250025) := b
 
 /-! ## Frozen batch sheet (Tier 3): bound to `Lcpg`, `bars7`, `defaultCpgScale` -/
 
-/-- Only the frozen benchmark ingredients and limits, on the designated scale and the 0.1 kg
-    grid; ingredient identity behind `bars7` remains a trusted input. -/
+/-- Tier 3: certifies **any** valid 0.1 kg-grid 500 kg batch sheet over the frozen ingredients
+    `bars7`, with `Lcpg` and `defaultCpgScale`; it is not equality to the single vector
+    `cpgBatchSheet`. Ingredient identity behind `bars7` remains a trusted input. -/
 def checkFrozenCpgBatchSheet (masses : List Rat) : Bool :=
   decide (masses.length = 7) && checkDesignatedCpgBatch Lcpg bars7 defaultCpgScale masses
 
+/-- Verdict form of `checkFrozenCpgBatchSheet` (any valid sheet over `bars7`, not one vector). -/
 def evaluateFrozenCpgBatchSheet (masses : List Rat) : Verdict :=
   evaluateDesignatedCpgBatch Lcpg bars7 defaultCpgScale masses
 
@@ -202,7 +214,9 @@ theorem evaluateFrozenCpgBatchSheet_verified_sound {masses : List Rat}
 
 /-! ## Case B1: the High Fiber rounding trap -/
 
-/-- Fiber declared as 0 g so only the 101.54(b) High Fiber row binds. -/
+/-- **Diagnostic LP toggle only.** Fiber declared as 0 g so only the 101.54(b) High Fiber row
+    binds; this is not a truthful 0 g label (`checkCpgRepRounding` rejects it, Phase7Gate3
+    `caseB1_rep_rounding_false`). -/
 def LcaseB1 : CpgLimits := { Lcpg with label := { Lcpg.label with declFiber := 0 } }
 /-- Nominal optimum under `LcaseB1`: $2.222959/kg. -/
 def caseB1Cert : PrimalDualCert := ⟨[(48333/76000), (0), (1019/15200), (1/20), (1/50), (11/50), (7/1000)], [(533/380), (0), (0), (0), (7199/1520), (79/10), (53/76), (0), (229/380), (0), (0), (0), (0), (0), (75/38), (0), (0), (0), (0), (0)], (1689449/760000), (1689449/760000), 0⟩
