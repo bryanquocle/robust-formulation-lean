@@ -1896,6 +1896,569 @@ end RobustFormulation.Phase5Witnesses
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase 6: FDA dairy standardization, 21 CFR 131.110 (SPEC.md §9)
+# ---------------------------------------------------------------------------
+
+DAIRY_CSV = Path("data/dairy_streams.csv")
+DAIRY_FIELDS = ("fat", "msnf", "water")
+DAIRY_HEADERS = ("stream", "role", *(f"{f}_{k}" for f in DAIRY_FIELDS for k in ("nom", "min", "max")),
+                 "cost_per_kg")
+#: CSV role spelling -> Lean `DairyRole` constructor.
+DAIRY_ROLES = {"raw_milk": "rawMilk", "skim_milk": "skimMilk", "cream": "cream",
+               "condensed_skim": "condensedSkim", "dry_whole_milk": "dryWholeMilk",
+               "nfdm": "nfdm", "added_water": "addedWater"}
+DAIRY_M = 10
+
+
+@dataclass(frozen=True)
+class DairyStream:
+    """Mirror of Lean `DairyStream` plus the CSV nominal composition."""
+
+    name: str
+    role: str  # CSV role spelling
+    fat: tuple[Fraction, Fraction]
+    msnf: tuple[Fraction, Fraction]
+    water: tuple[Fraction, Fraction]
+    cost: Fraction
+    nominal: tuple[Fraction, Fraction, Fraction]
+
+
+@dataclass(frozen=True)
+class DairyLimits:
+    """Mirror of Lean `DairyLimits`."""
+
+    min_fat: Fraction
+    max_fat: Fraction
+    min_msnf: Fraction
+    min_ts: Fraction
+    max_ts: Fraction
+    min_raw: Fraction
+    max_nfdm: Fraction
+
+
+#: 21 CFR 131.110(a) floors (min_fat, min_msnf) plus house specs (max_fat, TS band, raw-milk
+#: floor, NFDM ceiling). Mirror of Lean `defaultDairyLimits`.
+DEFAULT_DAIRY_LIMITS = DairyLimits(Fraction(13, 400), Fraction(3, 80), Fraction(33, 400),
+                                   Fraction(3, 25), Fraction(129, 1000), Fraction(1, 2),
+                                   Fraction(3, 100))
+DEFAULT_DAIRY_TAUS = [Fraction(1, 1000), Fraction(1, 1000), Fraction(2, 10000),
+                      Fraction(2, 10000), Fraction(0)]
+DEFAULT_DAIRY_BATCH = Fraction(10000)
+#: Phase 6 designated 10,000 kg silo sheet on the 1 kg grid (SPEC.md §9.4).
+SILO_SHEET = [Fraction(v) for v in (9387, 582, 5, 26, 0)]
+#: Tight total-solids ceiling for the box-vs-slab feasibility separation.
+TIGHT_MAX_TS = Fraction(16, 125)
+#: Case C: raw milk, skim, cream only, with MSNF floor 9%.
+CASE_C_DAIRY_MIN_MSNF = Fraction(9, 100)
+#: Case D: cream + NFDM + added water (21 CFR 131.110(a) adulteration).
+CASE_D_DAIRY = [Fraction(0), Fraction(0), Fraction(85, 1000), Fraction(0), Fraction(88, 1000),
+                Fraction(827, 1000)]
+ADDED_WATER = DairyStream("added_water", "added_water", (Fraction(0), Fraction(0)),
+                          (Fraction(0), Fraction(0)), (Fraction(1), Fraction(1)), Fraction(0),
+                          (Fraction(0), Fraction(0), Fraction(1)))
+
+
+def validate_dairy_csv(csv_path: Path) -> list[dict[str, str]]:
+    """Dairy CSV contract: exact header columns, unique stream names, known roles,
+    0 <= min <= nom <= max <= 1 per component, cost >= 0, exact three-part nominal closure
+    (fat_nom + msnf_nom + water_nom == 1) and a non-empty equality slab
+    (sum(min) <= 1 <= sum(max)). Exact closure is the synthetic-benchmark contract; independent
+    lab assays need a declared reconciliation convention (see validate_p5_csv)."""
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Dairy CSV not found: {csv_path}")
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        header = next(csv.reader(handle), None)
+    if not header:
+        raise ValueError(f"Dairy CSV has no header row: {csv_path}")
+    names = [h.strip() for h in header]
+    if names != header or len(set(names)) != len(names) or any(not h for h in names):
+        raise ValueError(f"Dairy CSV header has blank, duplicate or padded columns: {csv_path}")
+    missing = [h for h in DAIRY_HEADERS if h not in names]
+    if missing:
+        raise ValueError(f"Dairy CSV header is missing column(s) {missing}: {csv_path}")
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    errors, seen = [], {}
+    if not rows:
+        errors.append("no stream rows")
+    for idx, row in enumerate(rows, start=2):
+        name = (row.get("stream") or "").strip()
+        if not name:
+            errors.append(f"Row {idx}: empty stream name")
+        elif name in seen:
+            errors.append(f"Row {idx} ({name}): duplicate stream name (first on row {seen[name]})")
+        else:
+            seen[name] = idx
+        if (row.get("role") or "").strip() not in DAIRY_ROLES:
+            errors.append(f"Row {idx} ({name}): unknown role {row.get('role')!r}")
+        try:
+            vals = {f: tuple(parse_decimal(row.get(f"{f}_{k}")) for k in ("min", "nom", "max"))
+                    for f in DAIRY_FIELDS}
+            cost = parse_decimal(row.get("cost_per_kg"))
+        except ValueError as exc:
+            errors.append(f"Row {idx} ({name}): {exc}")
+            continue
+        for f, (lo, nom, hi) in vals.items():
+            if not (0 <= lo <= nom <= hi <= 1):
+                errors.append(f"Row {idx} ({name}) {f}: invalid bounds [{lo}, {nom}, {hi}]")
+        if cost < 0:
+            errors.append(f"Row {idx} ({name}): negative cost")
+        if sum(v[1] for v in vals.values()) != 1:
+            errors.append(f"Row {idx} ({name}): nominal fat + msnf + water != 1")
+        if not (sum(v[0] for v in vals.values()) <= 1 <= sum(v[2] for v in vals.values())):
+            errors.append(f"Row {idx} ({name}): empty equality slab")
+    if errors:
+        raise ValueError("Dairy CSV validation failed:\n  " + "\n  ".join(errors))
+    return rows
+
+
+def load_dairy_streams(csv_path: Path) -> list[DairyStream]:
+    out = []
+    for r in validate_dairy_csv(csv_path):
+        def iv(f):
+            return (Fraction(parse_decimal(r[f"{f}_min"])), Fraction(parse_decimal(r[f"{f}_max"])))
+        out.append(DairyStream(r["stream"].strip(), r["role"].strip(), iv("fat"), iv("msnf"),
+                               iv("water"), Fraction(parse_decimal(r["cost_per_kg"])),
+                               tuple(Fraction(parse_decimal(r[f"{f}_nom"])) for f in DAIRY_FIELDS)))
+    return out
+
+
+def dairy_box(s: DairyStream):
+    return ([s.fat[0], s.msnf[0], s.water[0]], [s.fat[1], s.msnf[1], s.water[1]])
+
+
+DAIRY_K = {"fat": [Fraction(1), Fraction(0), Fraction(0)],
+           "msnf": [Fraction(0), Fraction(1), Fraction(0)],
+           "ts": [Fraction(1), Fraction(1), Fraction(0)]}
+
+
+def d_slab_upper(k, s: DairyStream) -> Fraction:
+    lo, hi = dairy_box(s)
+    return slab_upper_vec(k, lo, hi, Fraction(1), Fraction(1))
+
+
+def d_slab_lower(k, s: DairyStream) -> Fraction:
+    return -d_slab_upper([-v for v in k], s)
+
+
+def d_box_upper(k, s: DairyStream) -> Fraction:
+    lo, hi = dairy_box(s)
+    return box_upper(k, lo, hi)
+
+
+def d_box_lower(k, s: DairyStream) -> Fraction:
+    return -d_box_upper([-v for v in k], s)
+
+
+def dairy_limits_valid(lim: DairyLimits) -> bool:
+    """Lean `checkDairyLimitsValid`."""
+    vals = (lim.min_fat, lim.max_fat, lim.min_msnf, lim.min_ts, lim.max_ts, lim.min_raw,
+            lim.max_nfdm)
+    return (all(0 <= Fraction(v) <= 1 for v in vals) and lim.min_fat <= lim.max_fat
+            and lim.min_ts <= lim.max_ts)
+
+
+def dairy_line_valid(s: DairyStream) -> bool:
+    """Lean `checkDairyLineValid` (weight sign is checked on the blend)."""
+    lo, hi = dairy_box(s)
+    return (s.cost >= 0 and all(unit_interval(iv) for iv in (s.fat, s.msnf, s.water))
+            and sum(lo) <= 1 <= sum(hi))
+
+
+def dairy_duplicates_consistent(ss: list[DairyStream]) -> bool:
+    """Lean `checkDairyDuplicatesConsistent`."""
+    def meta(s):
+        return (s.role, s.fat, s.msnf, s.water, s.cost)
+    return all(a.name != b.name or meta(a) == meta(b) for a in ss for b in ss)
+
+
+def dairy_scale_valid(ss: list[DairyStream], taus, batch) -> bool:
+    """Lean `checkDairyScaleValid`; strict length so `zip` never truncates."""
+    taus = [Fraction(t) for t in taus]
+    return (len(taus) == len(ss) and Fraction(batch) > 0 and all(t >= 0 for t in taus)
+            and sum(taus, Fraction(0)) < 1)
+
+
+def dairy_rows(lim: DairyLimits, ss: list[DairyStream], box: bool = False):
+    """Exact mirror of Lean `dairyRow` / `dairyBoxRow` (10 rows)."""
+    up, lo = (d_box_upper, d_box_lower) if box else (d_slab_upper, d_slab_lower)
+
+    def ind(role):
+        return [Fraction(1) if s.role == role else Fraction(0) for s in ss]
+    K = DAIRY_K
+    return [([Fraction(1)] * len(ss), Fraction(1)), ([Fraction(-1)] * len(ss), Fraction(-1)),
+            ([-v for v in ind("added_water")], Fraction(0)), (ind("raw_milk"), lim.min_raw),
+            ([-v for v in ind("nfdm")], -lim.max_nfdm),
+            ([lo(K["fat"], s) for s in ss], lim.min_fat),
+            ([-up(K["fat"], s) for s in ss], -lim.max_fat),
+            ([lo(K["msnf"], s) for s in ss], lim.min_msnf),
+            ([lo(K["ts"], s) for s in ss], lim.min_ts),
+            ([-up(K["ts"], s) for s in ss], -lim.max_ts)]
+
+
+def require_dairy_streams(lim: DairyLimits, ss: list[DairyStream]) -> None:
+    if not dairy_limits_valid(lim):
+        raise ValueError("invalid dairy limits")
+    if not all(dairy_line_valid(s) for s in ss):
+        raise ValueError("invalid dairy stream (bounds, cost or empty equality slab)")
+    if not dairy_duplicates_consistent(ss):
+        raise ValueError("duplicate stream names with inconsistent metadata")
+
+
+def build_dairy_lp(lim: DairyLimits, ss: list[DairyStream], box: bool = False) -> LP:
+    require_dairy_streams(lim, ss)
+    rows = dairy_rows(lim, ss, box)
+    return LP([r[0] for r in rows], [r[1] for r in rows], [s.cost for s in ss])
+
+
+def nominal_dairy(s: DairyStream) -> DairyStream:
+    f, m, w = s.nominal
+    return replace(s, fat=(f, f), msnf=(m, m), water=(w, w))
+
+
+def build_dairy_scale_lp(lim: DairyLimits, ss: list[DairyStream], taus) -> LP:
+    """Mirror of Lean `buildDairyScaleLP`: rows 0-1 unshifted, rows 2-9 shifted by
+    sum |a_j - rhs| tau_j. Raises ValueError on inputs `checkDairyScaleOptimal` rejects."""
+    require_dairy_streams(lim, ss)
+    if len(taus) != len(ss):
+        raise ValueError(f"len(taus) = {len(taus)} != len(streams) = {len(ss)}")
+    taus = [Fraction(t) for t in taus]
+    if any(t < 0 for t in taus) or sum(taus, Fraction(0)) >= 1:
+        raise ValueError("tolerances must be non-negative with sum < 1")
+    out = []
+    for i, (a, rhs) in enumerate(dairy_rows(lim, ss)):
+        shift = Fraction(0) if i in (0, 1) else sum((qabs(aj - rhs) * t for aj, t in zip(a, taus)),
+                                                    Fraction(0))
+        out.append((a, rhs + shift))
+    return LP([r[0] for r in out], [r[1] for r in out], [s.cost for s in ss])
+
+
+def dairy_batch_inputs_valid(lim: DairyLimits, ss: list[DairyStream], masses, taus, batch) -> bool:
+    """Lean `checkDairyBatchInputsValid` plus the `0 < sum(M - B tau)` guard of `checkDairyBatch`."""
+    if len(masses) != len(ss) or len(taus) != len(ss):
+        return False
+    masses = [Fraction(m) for m in masses]
+    taus = [Fraction(t) for t in taus]
+    return (dairy_limits_valid(lim) and all(dairy_line_valid(s) for s in ss)
+            and dairy_duplicates_consistent(ss) and dairy_scale_valid(ss, taus, batch)
+            and all(m >= 0 for m in masses) and sum(masses, Fraction(0)) == Fraction(batch)
+            and sum((m - Fraction(batch) * t for m, t in zip(masses, taus)), Fraction(0)) > 0)
+
+
+def dairy_batch_failures(lim: DairyLimits, ss: list[DairyStream], masses, taus=None,
+                         batch=DEFAULT_DAIRY_BATCH) -> list[int]:
+    """Mirror of Lean `checkDairyBatchRows`. Raises ValueError on malformed inputs."""
+    taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    if not dairy_batch_inputs_valid(lim, ss, masses, taus, batch):
+        raise ValueError("malformed dairy batch inputs (see checkDairyBatchInputsValid)")
+    masses = [Fraction(m) for m in masses]
+    taus = [Fraction(t) for t in taus]
+    batch = Fraction(batch)
+    return [i for i, (a, rhs) in enumerate(dairy_rows(lim, ss)) if i not in (0, 1) and
+            sum((lower_term(aj - rhs, m - batch * t, m + batch * t)
+                 for aj, m, t in zip(a, masses, taus)), Fraction(0)) < 0]
+
+
+def check_dairy_batch(lim: DairyLimits, ss: list[DairyStream], masses, taus=None,
+                      batch=DEFAULT_DAIRY_BATCH) -> bool:
+    """Mirror of Lean `checkDairyBatch`."""
+    taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    if not dairy_batch_inputs_valid(lim, ss, masses, taus, batch):
+        return False
+    return not dairy_batch_failures(lim, ss, masses, taus, batch)
+
+
+def check_designated_dairy_batch(lim: DairyLimits, ss: list[DairyStream], masses, taus=None,
+                                 batch=DEFAULT_DAIRY_BATCH) -> bool:
+    """Mirror of Lean `checkDesignatedDairyBatch` (10,000 kg, default taus, 5 streams, 1 kg grid)."""
+    taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    return (Fraction(batch) == DEFAULT_DAIRY_BATCH and [Fraction(t) for t in taus] == DEFAULT_DAIRY_TAUS
+            and len(ss) == 5 and all(Fraction(m).denominator == 1 for m in masses)
+            and check_dairy_batch(lim, ss, masses, taus, batch))
+
+
+def fat_min_lot(s: DairyStream) -> tuple[Fraction, Fraction, Fraction]:
+    """A mass-closed lot at the slab minimum of milkfat (Case B adversary)."""
+    f = max(s.fat[0], 1 - s.msnf[1] - s.water[1])
+    m = min(s.msnf[1], 1 - f - s.water[0])
+    return (f, m, 1 - f - m)
+
+
+def lean_dairy(s: DairyStream) -> str:
+    return (f"⟨\"{s.name}\", .{DAIRY_ROLES[s.role]}, ⟨{q(s.fat[0])}, {q(s.fat[1])}⟩, "
+            f"⟨{q(s.msnf[0])}, {q(s.msnf[1])}⟩, ⟨{q(s.water[0])}, {q(s.water[1])}⟩, {q(s.cost)}⟩")
+
+
+def lean_dcomp(c) -> str:
+    return f"⟨{q(c[0])}, {q(c[1])}, {q(c[2])}⟩"
+
+
+def run_pipeline_phase6(csv_path: Path, emit: Path) -> dict:
+    lim = DEFAULT_DAIRY_LIMITS
+    ss = load_dairy_streams(csv_path)
+    nom = solve_exact(build_dairy_lp(lim, [nominal_dairy(s) for s in ss]))
+    boxc = solve_exact(build_dairy_lp(lim, ss, box=True))
+    slab = solve_exact(build_dairy_lp(lim, ss))
+    box_lp = build_dairy_lp(lim, ss, box=True)
+    box_lhs = mat_vec(box_lp.A, slab.x)
+    box_failed = [i for i in range(DAIRY_M) if box_lhs[i] < box_lp.b[i]]
+    tight = replace(lim, max_ts=TIGHT_MAX_TS)
+    tight_box = build_dairy_lp(tight, ss, box=True)
+    if highs(tight_box).status != 2:
+        raise ValueError("tight-TS box LP is not infeasible")
+    tight_ray = farkas_ray(tight_box)
+    tight_slab = build_dairy_lp(tight, ss)
+    tight_slab_ok = all(v >= b for v, b in zip(mat_vec(tight_slab.A, slab.x), tight_slab.b))
+    scale = solve_exact(build_dairy_scale_lp(lim, ss, DEFAULT_DAIRY_TAUS))
+    exact_domain = all(x >= t for x, t in zip(scale.x, DEFAULT_DAIRY_TAUS))
+    if not check_designated_dairy_batch(lim, ss, SILO_SHEET):
+        raise ValueError("designated silo sheet fails")
+    silo_cost = dot([s.cost for s in ss], SILO_SHEET) / sum(SILO_SHEET)
+    lot_b = [fat_min_lot(s) for s in ss]
+    case_b_fat = dot(nom.x, [c[0] for c in lot_b])
+    c3 = ss[:3]
+    lim_c = replace(lim, min_msnf=CASE_C_DAIRY_MIN_MSNF)
+    c_lp = build_dairy_lp(lim_c, c3)
+    if highs(c_lp).status != 2:
+        raise ValueError("dairy Case C is not infeasible")
+    c_ray = farkas_ray(c_lp)
+    ss6 = ss + [ADDED_WATER]
+    d_lp = build_dairy_lp(lim, ss6)
+    d_lhs = mat_vec(d_lp.A, CASE_D_DAIRY)
+    case_d_failed = [i for i in range(DAIRY_M) if d_lhs[i] < d_lp.b[i]]
+
+    def f6(v):
+        return f"{float(v):.6f}"
+    tok = {
+        "streams": ",\n  ".join(lean_dairy(s) for s in ss),
+        "noms": ", ".join(lean_dcomp(s.nominal) for s in ss),
+        "nominal": lean_cert(nom), "nominal_obj": q(nom.obj), "nominal_float": f6(nom.obj),
+        "box": lean_cert(boxc), "box_obj": q(boxc.obj), "box_float": f6(boxc.obj),
+        "slab": lean_cert(slab), "slab_obj": q(slab.obj), "slab_float": f6(slab.obj),
+        "box_por": q(boxc.obj - nom.obj), "box_por_float": f6(boxc.obj - nom.obj),
+        "slab_por": q(slab.obj - nom.obj), "slab_por_float": f6(slab.obj - nom.obj),
+        "saving": q(boxc.obj - slab.obj), "saving_float": f6(boxc.obj - slab.obj),
+        "box_failed": "[" + ", ".join(str(i) for i in box_failed) + "]",
+        "tight_ts": q(TIGHT_MAX_TS), "tight_ray": qlist(tight_ray),
+        "scale": lean_cert(scale), "scale_obj": q(scale.obj), "scale_float": f6(scale.obj),
+        "silo": qlist(SILO_SHEET), "silo_cost": q(silo_cost), "silo_float": f6(silo_cost),
+        "lot_b": ", ".join(lean_dcomp(c) for c in lot_b), "case_b": q(case_b_fat),
+        "case_b_float": f"{float(case_b_fat) * 100:.4f}",
+        "c_msnf": q(CASE_C_DAIRY_MIN_MSNF), "c_ray": qlist(c_ray),
+        "case_d": qlist(CASE_D_DAIRY),
+        "d_failed": "[" + ", ".join(str(i) for i in case_d_failed) + "]",
+    }
+    text = LEAN_TEMPLATE_P6
+    for k, v in tok.items():
+        text = text.replace(f"@@{k}@@", str(v))
+    if "@@" in text:
+        raise ValueError("unreplaced template token")
+    with emit.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return {"nominal_obj": nom.obj, "box_obj": boxc.obj, "slab_obj": slab.obj,
+            "slab_x": slab.x, "box_por": boxc.obj - nom.obj, "slab_por": slab.obj - nom.obj,
+            "saving": boxc.obj - slab.obj, "box_failed_rows": box_failed,
+            "tight_ray": tight_ray, "tight_slab_ok": tight_slab_ok, "scale_obj": scale.obj,
+            "scale_x": scale.x, "exact_domain": exact_domain, "silo_cost": silo_cost,
+            "case_b_fat": case_b_fat, "case_c_ray": c_ray, "case_d_failed_rows": case_d_failed}
+
+
+LEAN_TEMPLATE_P6 = """-- GENERATED by python/solve_and_emit.py --emit-phase6 from data/dairy_streams.csv.
+-- Do not edit by hand. Phase 6 (SPEC.md §9): fluid milk standardized under 21 CFR 131.110 on the
+-- untouched SlabCore. Every stream lot is mass-closed, fat + msnf + water = 1, inside its COA box.
+-- `Ldairy` is the modeled baseline: the 131.110(a) floors (milkfat >= 3.25%, MSNF >= 8.25%, no
+-- added water) plus house specs (milkfat <= 3.75%, total solids 12.00-12.90%, raw milk >= 50%,
+-- NFDM <= 3%). Excluded: pasteurization, vitamins A/D (131.110(b)), characterizing flavors
+-- (131.110(c)), AOAC methods (131.110(d)) and labeling (131.110(e)). COA intervals in
+-- data/dairy_streams.csv are synthetic benchmark assumptions, not supplier claims.
+-- HiGHS only chooses a basis; exact rational certificates are rebuilt in Python and re-checked
+-- by the kernel. Units: USD per kg of standardized milk; silo sheets in kg.
+import RobustFormulation.DairyStandardization
+
+namespace RobustFormulation.Phase6Witnesses
+open RobustFormulation
+
+set_option maxHeartbeats 16000000
+
+/-- Streams from the dairy CSV (order: raw milk, raw skim, 40% cream, condensed skim, NFDM). -/
+def streams5 : List DairyStream := [
+  @@streams@@]
+
+def nomsDairy : List DairyComp := [@@noms@@]
+
+/-- The designated limits. -/
+def Ldairy : DairyLimits := defaultDairyLimits
+
+/-! ## Price of Robustness: nominal, independent box, equality slab (epsilon = 0) -/
+
+/-- Nominal optimum (point boxes): $@@nominal_float@@/kg. -/
+def nominalCert : PrimalDualCert := @@nominal@@
+/-- Independent-box optimum: $@@box_float@@/kg. -/
+def boxCert : PrimalDualCert := @@box@@
+/-- Equality-slab optimum: $@@slab_float@@/kg. -/
+def slabCert : PrimalDualCert := @@slab@@
+
+theorem dairy_nominal_optimal :
+    checkDairySlabOptimal Ldairy (nominalDairyStreams streams5 nomsDairy) nominalCert = true := by
+  decide +kernel
+theorem dairy_box_optimal : checkDairyBoxOptimal Ldairy streams5 boxCert = true := by
+  decide +kernel
+theorem dairy_slab_optimal : checkDairySlabOptimal Ldairy streams5 slabCert = true := by
+  decide +kernel
+
+/-- Designated dairy Price of Robustness: `Ldairy`, `streams5`, `nomsDairy` fixed; epsilon = 0. -/
+def checkDesignatedDairyPoR (rob nom : PrimalDualCert) : Bool :=
+  checkDairySlabPoR Ldairy streams5 nomsDairy rob nom
+
+theorem designated_dairy_bindings : Ldairy = defaultDairyLimits := rfl
+
+theorem dairy_designated_por_certified :
+    checkDesignatedDairyPoR slabCert nominalCert = true := by decide +kernel
+
+theorem dairy_nominal_value : nominalCert.primalObj = @@nominal_obj@@ := by decide +kernel
+theorem dairy_box_value : boxCert.primalObj = @@box_obj@@ := by decide +kernel
+theorem dairy_slab_value : slabCert.primalObj = @@slab_obj@@ := by decide +kernel
+/-- Box Price of Robustness = $@@box_por_float@@/kg. -/
+theorem dairy_box_por : boxCert.primalObj - nominalCert.primalObj = @@box_por@@ := by
+  decide +kernel
+/-- Slab Price of Robustness = $@@slab_por_float@@/kg. -/
+theorem dairy_slab_por : slabCert.primalObj - nominalCert.primalObj = @@slab_por@@ := by
+  decide +kernel
+/-- Box over-conservatism removed by mass closure = $@@saving_float@@/kg. -/
+theorem dairy_box_saving : boxCert.primalObj - slabCert.primalObj = @@saving@@ := by
+  decide +kernel
+
+theorem dairy_slab_min_cost :
+    ∀ x' : Vec, DairySlabEndpoints Ldairy (dairyBlendOf streams5 x') →
+      dairyLpCost streams5 (Vec.ofList slabCert.primal) ≤ dairyLpCost streams5 x' :=
+  (checkDairySlabPoR_sound dairy_designated_por_certified).2.2.2.2.2.1
+
+/-! ## Separation: slab-verified, independent-box indeterminate -/
+
+def slabBlend : DairyBlend := dairyBlendOf streams5 (Vec.ofList slabCert.primal)
+
+theorem separation_slab_verified : evaluateFrozenDairyBenchmark slabBlend = .verified := by
+  decide +kernel
+theorem separation_box_indeterminate : evaluateDairyBox Ldairy slabBlend = .indeterminate := by
+  decide +kernel
+/-- On the independent-box LP the slab optimum fails exactly rows @@box_failed@@ (min total
+    solids: the box lets fat, MSNF and water all sit low at once). -/
+theorem separation_box_failed_rows :
+    (List.range 10).filter (fun i => !decide ((buildDairyBoxLP Ldairy streams5).b i ≤
+      mulVec (buildDairyBoxLP Ldairy streams5).A 5 (Vec.ofList slabCert.primal) i)) =
+      @@box_failed@@ := by
+  decide +kernel
+
+theorem slabBlend_compliant : DairySlabCompliant Ldairy slabBlend :=
+  evaluateFrozenDairyBenchmark_verified_sound _ separation_slab_verified
+
+/-! ## Tight total solids: box infeasible, slab still verified -/
+
+def LtightTS : DairyLimits := { Ldairy with maxTotalSolids := @@tight_ts@@ }
+def tightBoxRay : FarkasCert := ⟨@@tight_ray@@⟩
+
+theorem tightTS_box_ray_checks :
+    checkFarkasIneq (buildDairyBoxLP LtightTS streams5).m (buildDairyBoxLP LtightTS streams5).n
+      (buildDairyBoxLP LtightTS streams5).A (buildDairyBoxLP LtightTS streams5).b tightBoxRay
+      = true := by
+  decide +kernel
+theorem tightTS_no_box_blend : ∀ x : Vec, ¬ DairyBoxEndpoints LtightTS (dairyBlendOf streams5 x) :=
+  dairyBoxLP_farkas_sound tightTS_box_ray_checks
+theorem tightTS_slab_verified : evaluateDairy LtightTS slabBlend = .verified := by decide +kernel
+
+/-! ## Coriolis silo metering (`defaultDairyScale`) -/
+
+/-- Metered continuous optimum: $@@scale_float@@/kg. -/
+def scaleCert : PrimalDualCert := @@scale@@
+
+theorem scale_optimal : checkDairyScaleOptimal Ldairy streams5 defaultDairyScale scaleCert = true := by
+  decide +kernel
+theorem scale_value : scaleCert.primalObj = @@scale_obj@@ := by decide +kernel
+/-- Exact metering domain: `x j ≥ τ j` on all five streams (P5-03). -/
+theorem scale_exact_domain :
+    allLt 5 (fun j => decide (Vec.ofList defaultDairyScale.taus j ≤ Vec.ofList scaleCert.primal j))
+      = true := by
+  decide +kernel
+
+/-- Designated 10,000 kg silo sheet on the 1 kg grid (kg): $@@silo_float@@/kg. -/
+def siloSheet : List Rat := @@silo@@
+
+theorem silo_verified :
+    evaluateDesignatedDairyBatch Ldairy streams5 defaultDairyScale siloSheet = .verified := by
+  decide +kernel
+theorem silo_cost :
+    vsum 5 (fun j => dRowOf (fun s => s.costPerKg) streams5 j * Vec.ofList siloSheet j) /
+      vsum 5 (Vec.ofList siloSheet) = @@silo_cost@@ := by
+  decide +kernel
+theorem silo_exact_domain :
+    allLt 5 (fun j => decide (defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j ≤
+      Vec.ofList siloSheet j)) = true := by
+  decide +kernel
+
+/-- Every metering within ±10 kg (raw milk, skim) / ±2 kg (cream, condensed skim) / 0 kg (NFDM)
+    of the sheet, with every mass-closed lot in its COA box, meets the modeled baseline. -/
+theorem silo_sound :
+    ∀ m : Vec, (∀ j < streams5.length, 0 ≤ m j ∧
+        Vec.ofList siloSheet j - defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j ≤ m j ∧
+        m j ≤ Vec.ofList siloSheet j + defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j) →
+      DairySlabCompliant Ldairy (dairyBlendOf streams5 (fun j => m j / vsum streams5.length m)) :=
+  (checkDesignatedDairyBatch_sound (evaluateDesignatedDairyBatch_verified_sound silo_verified)).2.2.2.2
+
+/-! ## Case B: the nominal optimum fails on an admissible seasonal lot -/
+
+/-- Mass-closed lots at minimum milkfat in every COA box. -/
+def caseBLot : List DairyComp := [@@lot_b@@]
+
+theorem caseB_lot_admissible : checkNominalDairyInSlab streams5 caseBLot = true := by
+  decide +kernel
+/-- Milkfat of the nominal optimum on that lot: @@case_b_float@@% < 3.25%. -/
+theorem caseB_fat :
+    dRealSum dairyFatK (dairyBlendOf streams5 (Vec.ofList nominalCert.primal)) caseBLot =
+      @@case_b@@ := by
+  decide +kernel
+theorem caseB_not_compliant :
+    ¬ DairyCompliant Ldairy (dairyBlendOf streams5 (Vec.ofList nominalCert.primal)) caseBLot :=
+  fun h => absurd h.2.2.2.2.2.1 (by rw [caseB_fat]; decide +kernel)
+
+/-! ## Case C: raw milk, skim and cream cannot reach MSNF @@c_msnf@@ -/
+
+def streams3 : List DairyStream := streams5.take 3
+def LcaseC : DairyLimits := { Ldairy with minMSNF := @@c_msnf@@ }
+def caseCRay : FarkasCert := ⟨@@c_ray@@⟩
+
+theorem caseC_ray_checks :
+    checkFarkasIneq (buildDairySlabLP LcaseC streams3).m (buildDairySlabLP LcaseC streams3).n
+      (buildDairySlabLP LcaseC streams3).A (buildDairySlabLP LcaseC streams3).b caseCRay = true := by
+  decide +kernel
+theorem caseC_no_blend : ∀ x : Vec, ¬ DairySlabEndpoints LcaseC (dairyBlendOf streams3 x) :=
+  dairySlabLP_farkas_sound caseC_ray_checks
+theorem caseC_verdict : evaluateDairyWithFarkas LcaseC streams3 [1, 0, 0] caseCRay = .infeasible := by
+  decide +kernel
+
+/-! ## Case D: 21 CFR 131.110(a) added-water adulteration -/
+
+def addedWaterStream : DairyStream := ⟨"added_water", .addedWater, ⟨0, 0⟩, ⟨0, 0⟩, ⟨1, 1⟩, 0⟩
+def streams6 : List DairyStream := streams5 ++ [addedWaterStream]
+/-- Cream + NFDM + added water (raw milk, skim, cream, condensed skim, NFDM, water). -/
+def caseD : List Rat := @@case_d@@
+
+theorem caseD_rejected :
+    evaluateFrozenDairyBenchmark (dairyBlendOf streams6 (Vec.ofList caseD)) = .indeterminate := by
+  decide +kernel
+/-- Composition rows 5–9 all pass; rows 2 (added water), 3 (raw milk) and 4 (NFDM) each fail. -/
+theorem caseD_failed_rows :
+    (List.range 10).filter (fun i => !decide ((buildDairySlabLP Ldairy streams6).b i ≤
+      mulVec (buildDairySlabLP Ldairy streams6).A 6 (Vec.ofList caseD) i)) = @@d_failed@@ := by
+  decide +kernel
+theorem caseD_not_compliant :
+    ∀ r, ¬ DairyCompliant Ldairy (dairyBlendOf streams6 (Vec.ofList caseD)) r :=
+  fun _ h => absurd h.2.2.1 (by decide +kernel)
+
+end RobustFormulation.Phase6Witnesses
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate ingredient COA intervals, solve the robust sausage LP, emit Lean witnesses."
@@ -1913,6 +2476,11 @@ def main() -> int:
                              "data/sausage_ingredients_p5.csv (Phase5Witnesses.lean).")
     parser.add_argument("--csv-p5", type=Path, default=P5_CSV,
                         help="Path to the Phase 5 residual CSV.")
+    parser.add_argument("--emit-phase6", type=Path, default=None, metavar="PATH",
+                        help="Also emit the Phase 6 dairy witness module from "
+                             "data/dairy_streams.csv (Phase6Witnesses.lean).")
+    parser.add_argument("--csv-dairy", type=Path, default=DAIRY_CSV,
+                        help="Path to the Phase 6 dairy stream CSV.")
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
@@ -1945,6 +2513,12 @@ def main() -> int:
         for key in ("slab_obj", "rescue_obj", "s1_obj", "b1_cost", "s2_obj", "b2_cost"):
             print(f"Phase 5 {key} {p5[key]} = {float(p5[key]):.6f} $/kg")
         print(f"Wrote {args.emit_phase5}")
+    if args.emit_phase6 is not None:
+        p6 = run_pipeline_phase6(args.csv_dairy, args.emit_phase6)
+        for key in ("nominal_obj", "box_obj", "slab_obj", "saving", "scale_obj", "silo_cost",
+                    "case_b_fat"):
+            print(f"Phase 6 {key} {p6[key]} = {float(p6[key]):.6f}")
+        print(f"Wrote {args.emit_phase6}")
     return 0
 
 

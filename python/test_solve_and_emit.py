@@ -650,5 +650,168 @@ class Phase5Gate3(unittest.TestCase):
                 se.checked_tighten_limits(L, m)
 
 
+DAIRY_CSV = REPO / "data" / "dairy_streams.csv"
+
+
+def write_dairy_variant(edit) -> Path:
+    with DAIRY_CSV.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames
+        rows = list(reader)
+    rows = edit(rows)
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"dairy_variant_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return tmp
+
+
+class Phase6Ingestion(unittest.TestCase):
+    """Dairy CSV contract and Lean-parity preflight (no solver needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = se.load_dairy_streams(DAIRY_CSV)
+        cls.L = se.DEFAULT_DAIRY_LIMITS
+        cls.T = se.DEFAULT_DAIRY_TAUS
+
+    def test_csv_loads(self):
+        self.assertEqual([s.name for s in self.S],
+                         ["raw_milk", "raw_skim", "cream_40", "condensed_skim", "nfdm"])
+        self.assertTrue(all(sum(s.nominal) == 1 for s in self.S))
+        self.assertTrue(all(se.dairy_line_valid(s) for s in self.S))
+
+    def test_csv_rejections(self):
+        cases = [set_field(0, "fat_nom", "0.0380"),          # closure broken
+                 set_field(0, "fat_min", "0.0400"),          # min > nom
+                 set_field(0, "water_max", "1.2"),           # > 1
+                 set_field(0, "cost_per_kg", "-1"),
+                 set_field(0, "role", "whey"),
+                 set_field(1, "stream", "raw_milk"),         # duplicate name
+                 set_field(0, "msnf_nom", "abc")]
+
+        def shrink(rows):  # sum(max) < 1 with nominal closure kept
+            rows[0]["water_min"], rows[0]["water_nom"], rows[0]["water_max"] = "0.8600", "0.8700", "0.8700"
+            rows[0]["fat_nom"], rows[0]["msnf_nom"] = "0.0395", "0.0890"
+            return rows
+        cases.append(shrink)
+        for edit in cases:
+            with self.assertRaises(ValueError):
+                se.validate_dairy_csv(write_dairy_variant(edit))
+
+    def test_limits_and_duplicates(self):
+        self.assertTrue(se.dairy_limits_valid(self.L))
+        self.assertFalse(se.dairy_limits_valid(replace(self.L, min_fat=Fraction(1, 20))))
+        self.assertFalse(se.dairy_limits_valid(replace(self.L, max_ts=Fraction(-1))))
+        clash = replace(self.S[0], cost=Fraction(1, 10))
+        self.assertFalse(se.dairy_duplicates_consistent(self.S + [clash]))
+        self.assertTrue(se.dairy_duplicates_consistent(self.S + [self.S[0]]))
+
+    def test_silo_sheet_and_rejections(self):
+        L, S, T, B = self.L, self.S, self.T, se.SILO_SHEET
+        self.assertTrue(se.check_designated_dairy_batch(L, S, B))
+        self.assertEqual(sum(B), 10000)
+        off = [Fraction("9387.5"), Fraction("581.5"), 5, 26, 0]
+        rejects = {
+            "negative taus": lambda: se.check_dairy_batch(L, S, B, [-t for t in T]),
+            "negative batch": lambda: se.check_dairy_batch(L, S, B, batch=-10000),
+            "negative masses": lambda: se.check_dairy_batch(L, S, [-m for m in B]),
+            "short taus": lambda: se.check_dairy_batch(L, S, B, []),
+            "long taus": lambda: se.check_dairy_batch(L, S, B, T + [0]),
+            "short masses": lambda: se.check_dairy_batch(L, S, B[:-1]),
+            "long masses": lambda: se.check_dairy_batch(L, S, B + [0, 0]),
+            "off grid designated": lambda: se.check_designated_dairy_batch(L, S, off),
+            "1000 kg designated": lambda: se.check_designated_dairy_batch(
+                L, S, [m / 10 for m in B], batch=1000),
+            "swapped designated": lambda: se.check_designated_dairy_batch(
+                L, S, B, [T[2], T[3], T[0], T[1], T[4]]),
+            "clash": lambda: se.check_dairy_batch(L, S + [replace(S[0], cost=0)], B + [0], T + [0]),
+        }
+        for name, fn in rejects.items():
+            self.assertFalse(fn(), name)
+        self.assertTrue(se.check_dairy_batch(L, S, [m / 10 for m in B], batch=1000))
+
+    def test_preflight_raises(self):
+        L, S, T = self.L, self.S, self.T
+        bad = replace(L, min_ts=Fraction(1, 5))
+        for taus, lim, ss in (([], L, S), (T + [0], L, S), ([-t for t in T], L, S),
+                              (T, bad, S), (T + [0], L, S + [replace(S[0], cost=0)])):
+            with self.assertRaises(ValueError):
+                se.build_dairy_scale_lp(lim, ss, taus)
+            with self.assertRaises(ValueError):
+                se.dairy_batch_failures(lim, ss, se.SILO_SHEET + [0] * (len(ss) - 5), taus)
+
+    def test_case_b_lot_mass_closed(self):
+        for s in self.S:
+            lot = se.fat_min_lot(s)
+            self.assertEqual(sum(lot), 1)
+            self.assertTrue(all(lo <= v <= hi for v, (lo, hi) in zip(lot, (s.fat, s.msnf, s.water))))
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase6Pipeline(unittest.TestCase):
+    """SPEC.md §9 exact targets, byte identity across all four witness files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P6_a.lean"
+        cls.out = se.run_pipeline_phase6(DAIRY_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_eight_exact_targets(self):
+        o = self.out
+        self.assertEqual(o["nominal_obj"], Fraction(115159, 254450))
+        self.assertEqual(o["box_obj"], Fraction(36637127, 75256000))
+        self.assertEqual(o["box_por"], Fraction(13118225223, 382977784000))
+        self.assertEqual(o["slab_obj"], Fraction(7153, 15300))
+        self.assertEqual(o["slab_por"], Fraction(1162963, 77861700))
+        self.assertEqual(o["saving"], Fraction(222418751, 11514168000))
+        self.assertEqual(o["box_failed_rows"], [8])
+        self.assertTrue(o["tight_slab_ok"])
+        self.assertGreater(sum(o["tight_ray"]), 0)
+        self.assertEqual(o["scale_obj"], Fraction(2749464859, 5868500000))
+        self.assertTrue(o["exact_domain"])
+        self.assertEqual(o["silo_cost"], Fraction(58567, 125000))
+        self.assertEqual(o["case_b_fat"], Fraction(1847203, 61068000))
+        self.assertLess(o["case_b_fat"], Fraction(13, 400))
+
+    def test_cases_c_d(self):
+        self.assertGreater(sum(self.out["case_c_ray"]), 0)
+        self.assertEqual(self.out["case_d_failed_rows"], [2, 3, 4])
+
+    def test_emitted_text(self):
+        for needle in ("def checkDesignatedDairyPoR (rob nom : PrimalDualCert) : Bool :=",
+                       "checkDairySlabPoR Ldairy streams5 nomsDairy rob nom",
+                       "theorem dairy_designated_por_certified", "21 CFR 131.110"):
+            self.assertIn(needle, self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit"):
+            self.assertNotIn(bad, self.text)
+
+    def test_dairy_module_imports(self):
+        text = (REPO / "RobustFormulation" / "DairyStandardization.lean").read_text(encoding="utf-8")
+        imports = [l for l in text.splitlines() if l.startswith("import ")]
+        self.assertEqual(imports, ["import RobustFormulation.SlabCore",
+                                   "import RobustFormulation.Checker"])
+        for banned in ("FSISLimits", "IngredientBox"):
+            self.assertNotIn(banned, text)
+        for mod in ("BoxRobust", "RobustLP", "CoupledSimplex", "ResidualSlab",
+                    "OperationalMargins", "Witnesses", "Regressions"):
+            self.assertNotIn(f"RobustFormulation.{mod}", text)
+
+    def test_regeneration_byte_identical_all_four(self):
+        jobs = (("Witnesses.lean", lambda o: se.run_pipeline(GOOD_CSV, o)),
+                ("Phase4Witnesses.lean", lambda o: se.run_pipeline_phase4(GOOD_CSV, o)),
+                ("Phase5Witnesses.lean", lambda o: se.run_pipeline_phase5(P5_CSV, o, v1_csv=GOOD_CSV)),
+                ("Phase6Witnesses.lean", lambda o: se.run_pipeline_phase6(DAIRY_CSV, o)))
+        for name, fn in jobs:
+            a, b = Path(_TMP.name) / f"p6g1_{name}", Path(_TMP.name) / f"p6g2_{name}"
+            fn(a)
+            fn(b)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+            self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
+
+
 if __name__ == "__main__":
     unittest.main()
