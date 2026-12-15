@@ -9,4 +9,9 @@ import RobustFormulation.Phase3Regressions
 import RobustFormulation.CoupledSimplex
 import RobustFormulation.Phase4Witnesses
 import RobustFormulation.Phase4Regressions
+import RobustFormulation.SlabCore
+import RobustFormulation.ResidualSlab
+import RobustFormulation.OperationalMargins
+import RobustFormulation.Phase5Witnesses
+import RobustFormulation.Phase5Regressions
 import RobustFormulation.AxiomAudit
