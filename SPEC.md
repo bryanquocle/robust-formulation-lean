@@ -89,12 +89,13 @@ Every evaluation returns `verified | infeasible | indeterminate | invalid`:
 
 ---
 
-## 6. 4-Phase Roadmap
+## 6. Roadmap
 
 - **Phase 1 (Complete):** Repo skeleton, hardened `SPEC.md`, COA CSV with roles/protein groups, compiling starter Lean 4 types/checker.
 - **Phase 2 (Complete + Closed):** Core theorems proved (`435939c`); adversarial audit remediated (`5367e25`, `47f10e3`, `6788309`).
 - **Phase 3 (Complete + Closed):** Python `Decimal`-validated HiGHS solver $\to$ `Witnesses.lean` Cases A–D, canonical LP bridge, cross-SciPy determinism (`ad62966`).
-- **Phase 4 (Active — Coupled Mass-Closure Simplex):** Physical mass conservation $f_j + w_j + p_j + s_j \le 1$ via exact Lagrangian duality ($\lambda \in \{0, 1\}$) in additive modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`, `Phase4Regressions.lean`).
+- **Phase 4 (Complete + Closed at `1a49667`):** Physical mass conservation $f_j + w_j + p_j + s_j \le 1$ via exact Lagrangian duality ($\lambda \in \{0, 1\}$) in additive modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`, `Phase4Regressions.lean`).
+- **Phase 5 (Active — Two-Sided Residual Closure, Operational Guardbands & Weighing Robustness):** Two-layer additive expansion separating category-agnostic mathematics (`SlabCore.lean`) from USDA FSIS sausage adapters (`ResidualSlab.lean`, `OperationalMargins.lean`, `Phase5Witnesses.lean`, `Phase5Regressions.lean`).
 
 ---
 
@@ -118,3 +119,36 @@ All v1 modules (`BoxRobust.lean`, `RobustLP.lean`, `Witnesses.lean`) remain froz
    - **Coupled Price of Robustness (`ε = 0`):** `24513357/50000000` (`$0.490267/kg` raw batch, `+15.92%`)
    - **Box over-conservatism eliminated:** `1719064309/10504000000` (`$0.163658/kg` raw batch, `25.03%` of the v1 box premium)
    - **Strict separation:** Coupled-optimal blend is `.verified` under `evaluateCoupled` while `.indeterminate` under v1 `evaluate` (failing Row 13 only via unphysical `>100%` meat corners).
+
+---
+
+## 8. Phase 5: Two-Sided Residual Closure, Operational Margins & Weighing Robustness
+
+All v1 and closed Phase 4 modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`, `Phase4Regressions.lean`) and `data/sausage_ingredients.csv` remain frozen and unmodified. Phase 5 resolves `P4-04` and `P4-05`, eliminates the `P4-06` generic tightness gap, and certifies plant-discretized recipes (`P4-02`) behind a clean **two-layer boundary** so future food categories (dairy, plant-based, nutrition) reuse the core mathematics without sausage lock-in.
+
+1. **Category-Agnostic Math Core (`SlabCore.lean`, zero `FSISLimits` imports):**
+   - **`BoxSlab` & Constructive Non-Emptiness:** General component-interval vector `lo_i ≤ hi_i` constrained by two-sided sum closure `sumLo ≤ ∑ c_i ≤ sumHi`, checked by `lo ≤ hi ∧ sumLo ≤ sumHi ∧ ∑ lo ≤ sumHi ∧ ∑ hi ≥ sumLo` with a constructive `exists_inSlab` witness.
+   - **Universal Exact Signed Lagrangian Dual (`slabUpper`, `slabLower`):**
+     $$\text{slabUpper}(k, \text{slab}) := \min_{\lambda \in \{0\} \cup \{k_i\}} \Big((\text{if } \lambda \ge 0 \text{ then } \lambda \cdot \text{sumHi} \text{ else } \lambda \cdot \text{sumLo}) + \text{boxUpper}(k - \lambda \mathbf{1}, \text{slab})\Big),$$
+     with `slabLower k slab := -slabUpper (-k) slab`. Proved universally sound (`eval_le_slabUpper`, `slabLower_le_eval`) for *arbitrary* `k`, eliminating the Phase 4 `λ ∈ {0, 1}` restriction (`P4-06` `2s` evaluates directly to exact `9/5`).
+   - **Linearized Ratio-Clearing for Scale Errors (`MassBox`):** For raw batch weighings $m_j \in [\underline{m}_j, \overline{m}_j]$ with $\underline{m}_j \ge 0$ and $\sum \underline{m}_j > 0$, any linear ratio inequality $\sum a_j (m_j / \sum m_k) \le \text{rhs}$ (or $\ge \text{rhs}$) clears the positive denominator $\sum m_k$ and reduces soundly to $\sum_j \text{upper}(a_j - \text{rhs}, [\underline{m}_j, \overline{m}_j]) \le 0$ (`massBox_ratio_le`, `massBox_ratio_ge`). Symmetric scale-error corollary (`symMassBox_ratio_le`, `symMassBox_ratio_ge`): for $m_j \in [x_j - \tau_j, x_j + \tau_j]$ with $x_j \ge \tau_j$, $\sum x_j = 1$, and $\sum \tau_j < 1$, shifting $\text{rhs}$ by $\sum |a_j - \text{rhs}| \tau_j$ guarantees compliance across all admissible scale perturbations.
+
+2. **FSIS Two-Sided Residual Adapter (`ResidualSlab.lean`, `data/sausage_ingredients_p5.csv`):**
+   - `SlabIngredientBox` pairs each `IngredientBox` with a non-measured residual interval $r_j \in [\underline{r}_j, \overline{r}_j]$ (ash, carbohydrates, spice/cure carriers; Phase 4 corresponds to $[0, 1]$), inducing `sumLo = 1 - r.hi`, `sumHi = 1 - r.lo`.
+   - `RealizesSlab`, `SlabCompliant`, `SlabEndpoints`, `slabRobust`, 22-row `buildSlabRobustLP` (using `slabUpper` on rows 8–13, 18–19 and `slabLower` on rows 14–17, 20–21), bidirectional bridges, frozen wrappers (`checkFrozenSlabBenchmark`, `evaluateFrozenSlabBenchmark`), `evaluateSlabWithFarkas` (with `xs.length != ings.length → .invalid` length guard + `_length_mismatch` theorem), and `checkSlabPriceOfRobustness` / `checkDesignatedSlabPoR`.
+
+3. **Operational Safety Margins & Plant Scale Weighing (`OperationalMargins.lean`):**
+   - **`MarginSpec` (`defaultMargins`):** Additive guardbands applied via `tightenLimits lim margins`: `fatMargin = 25/10000` (`≤ 29.75%`), `fawMargin = 25/10000` (`≤ 39.75%`), `proteinMargin = 25/10000` (`≥ 12.25%`), `saltLoMargin = 0`, `saltHiMargin = 0`, `yieldLoMargin = 5/1000` (`0.875`), `yieldHiMargin = 5/1000` (`0.925`), with monotonicity `tightenLimits_monotone : SlabCompliant (tightenLimits lim m) b → SlabCompliant lim b`.
+   - **`ScaleSpec` (`defaultScale`):** `batchMassKg = 100`, fractional weighing tolerances `taus = [5/10000, 5/10000, 5/10000, 1/10000, 1/10000, 1/10000]` (`±50 g` on majors, `±10 g` on minors for a `100 kg` batch), and `seasoningBand = 5/10000` (`[1.45%, 1.55%]` realized seasoning around a **fixed** `1.5%` batch target so cure under-dosing is never used as a slack trick).
+   - **24-Row Scale-Robust LP (`buildScaleSlabLP`):** Keeps target rows `0–1` (`∑ x = 1`) and `4–5` (`seasoning = 0.015`) unshifted, shifts rows `2–3`, `6–21` by $\sum |a_j - \text{rhs}| \tau_j$, and enforces realized seasoning band `[target - band, target + band]` with scale shifts on rows `22–23`, backed by `scaleSlabLP_feasible_sound` and a direct discretized-batch verifier (`checkPlantBatch`, `evaluatePlantBatch`) checking `0.1 kg`-rounded `100 kg` batch sheets over `MassBox`.
+
+4. **Target Verified Phase 5 Benchmark Numbers (from `data/sausage_ingredients_p5.csv`, USD/kg raw batch, `ε = 0`):**
+   - **Phase 5a Two-Sided Slab Optimum (`defaultFSISLimits`):** `230823137157/64675000000` (`$3.568970/kg`; opens Branch 2 slack, fails Phase 4 Row 13 by `-0.000161` for strict separation).
+   - **Case C Rescue (`Witnesses.widened` + Phase 5 residual bounds):** **Feasible** and `.verified` at `15195533967/3184000000` (`$4.772467/kg`), because $f + w + p \ge 0.988$ raises minimum beef protein from `8%` to `12.8%`.
+   - **Case C5 True Slab Infeasibility:** Mass-consistent widening of `Witnesses.widened` (`beef` `moisture.hi` widened `0.64 → 0.72` alongside the `0.08` protein drop) remains **Farkas-infeasible** under Phase 5a (`b·y > 0`).
+   - **Phase 5b-1 Scale-Tolerance Continuous Optimum (`defaultFSISLimits` + `defaultScale`):** `144772158772843/40421875000000` (`$3.581530/kg`).
+   - **Phase 5b-1 `0.1 kg`-Grid `100 kg` Plant Batch:** `[40.9, 32.6, 21.7, 1.7, 1.6, 1.5]` kg = `359947/100000` (`$3.599470/kg`).
+   - **Phase 5b-2 Guardbanded + Scale-Tolerance Continuous Optimum (`defaultMargins` + `defaultScale`):** `192181516224677/51740000000000` (`$3.714370/kg`).
+   - **Phase 5b-2 `0.1 kg`-Grid `100 kg` Guardbanded Plant Batch:** `[43.8, 30.7, 20.7, 1.7, 1.6, 1.5]` kg = `372977/100000` (`$3.729770/kg`, still below v1 box `$3.732675/kg` despite full guardbands, `[0.875, 0.925]` yield, scale tolerances, and `0.1 kg` discretization).
+
+5. **Out-of-Scope Boundary:** Non-moisture fat/protein drip loss (bilinear), cure/nitrite/phosphate statutory limits, microbial lethality, and commercial plant release remain outside the trusted computing base.
