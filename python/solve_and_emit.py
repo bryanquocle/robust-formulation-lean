@@ -3675,6 +3675,1091 @@ end RobustFormulation.Phase7Witnesses
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase 8: Biosecurity supply-shock ration and mycotoxin defense (SPEC.md §11, Option 8A)
+# ---------------------------------------------------------------------------
+
+BIO_CSV = Path("data/biosecurity_ration_stocks.csv")
+#: The five slab coordinates (Lean `BioComp` order).
+BIO_PROX = ("fat", "protein", "avail_carb", "fiber", "moisture")
+#: The four trace attributes outside the slab (Lean `lysine vitA aflatoxin don`).
+BIO_TRACES = ("lysine", "vit_a", "aflatoxin", "don")
+BIO_HEADERS = ("commodity", "role",
+               *(f"{f}_{k}" for f in BIO_PROX + ("residual",) + BIO_TRACES
+                 for k in ("nom", "min", "max")), "cost_per_kg")
+#: CSV role spelling -> Lean `BioRole` constructor (read-only).
+BIO_ROLES = MappingProxyType({"cereal_wheat": "cerealWheat", "cereal_maize": "cerealMaize",
+                              "legume_pulse": "legumePulse", "oil_fortified": "oilFortified",
+                              "sugar_staple": "sugarStaple", "premix_fortif": "premixFortif",
+                              "resilient_protein": "resilientProtein"})
+#: Canonical designated bin assignment (Lean `canonicalBioRoles`).
+CANONICAL_BIO_ROLES = ("cereal_wheat", "cereal_maize", "legume_pulse", "oil_fortified",
+                       "sugar_staple", "premix_fortif", "resilient_protein")
+#: Per-lot CSV contract ceilings (Layer-1 quarantine at the defaults; ppb).
+BIO_CSV_MAX_AFLATOXIN = Fraction(20)
+BIO_CSV_MAX_DON = Fraction(1000)
+
+
+@dataclass(frozen=True)
+class BioCommodity:
+    """Mirror of Lean `BioCommodity` plus the CSV nominals. Manual `__slots__` (Python 3.9 has
+    no `slots=True`): no live `__dict__`, so `vars()` raises `TypeError`."""
+
+    __slots__ = ("name", "role", "comp", "residual", "traces", "cost", "nominal", "residual_nom",
+                 "trace_nom")
+    name: str
+    role: str  # CSV role spelling
+    comp: tuple  # five (lo, hi) proximate intervals, BIO_PROX order
+    residual: tuple[Fraction, Fraction]
+    traces: tuple  # four (lo, hi) trace intervals, BIO_TRACES order
+    cost: Fraction
+    nominal: tuple  # five nominal fractions
+    residual_nom: Fraction
+    trace_nom: tuple  # four nominal trace concentrations
+
+
+@dataclass(frozen=True)
+class BioLimits:
+    """Mirror of Lean `BioLimits` (per person-day). Manual `__slots__`."""
+
+    __slots__ = ("min_ration_kg", "max_ration_kg", "min_kcal", "min_prot_share", "min_fat_share",
+                 "min_lysine_g", "min_vit_a_ug", "max_vit_a_ug", "max_don_ug", "max_moisture",
+                 "max_sugar_kg", "max_lot_aflatoxin_ppb", "max_lot_don_ppb")
+    min_ration_kg: Fraction
+    max_ration_kg: Fraction
+    min_kcal: Fraction
+    min_prot_share: Fraction
+    min_fat_share: Fraction
+    min_lysine_g: Fraction
+    min_vit_a_ug: Fraction
+    max_vit_a_ug: Fraction
+    max_don_ug: Fraction
+    max_moisture: Fraction
+    max_sugar_kg: Fraction
+    max_lot_aflatoxin_ppb: Fraction
+    max_lot_don_ppb: Fraction
+
+
+@dataclass(frozen=True)
+class BioDepotSpec:
+    """Mirror of Lean `BioDepotSpec`: person-days per batch and per-position tolerances
+    (kg/person-day). Manual `__slots__`."""
+
+    __slots__ = ("batch_persons", "taus")
+    batch_persons: Fraction
+    taus: tuple
+
+
+#: Mirror of Lean `defaultBioLimits` (Sphere 2018, WHO/FAO/UNU 2007, NASEM 2001, WHO 2015,
+#: FDA CPG 555.400, FDA 2010 DON advisory, JECFA 2010).
+DEFAULT_BIO_LIMITS = BioLimits(Fraction(1, 4), Fraction(13, 20), Fraction(2100), Fraction(1, 10),
+                               Fraction(17, 100), Fraction(9, 5), Fraction(500), Fraction(3000),
+                               Fraction(60), Fraction(3, 25), Fraction(1, 20), Fraction(20),
+                               Fraction(1000))
+BASELINE_CAPS = (Fraction(7, 20), Fraction(7, 20), Fraction(3, 20), Fraction(2, 25), Fraction(1, 20),
+                 Fraction(1, 100), Fraction(0))
+SHOCK_CAPS = (Fraction(7, 20), Fraction(7, 20), Fraction(0), Fraction(2, 25), Fraction(1, 20),
+              Fraction(1, 100), Fraction(0))
+RESCUE_CAPS = (Fraction(7, 20), Fraction(7, 20), Fraction(0), Fraction(2, 25), Fraction(1, 20),
+               Fraction(1, 100), Fraction(3, 50))
+#: 1,000-person-day depot: ±1 kg sacks, ±0.2 kg oil, ±0.02 kg premix, closed sugar / protein.
+DEFAULT_BIO_DEPOT = BioDepotSpec(Fraction(1000), (Fraction(1, 1000), Fraction(1, 1000),
+                                                  Fraction(1, 1000), Fraction(1, 5000), Fraction(0),
+                                                  Fraction(1, 50000), Fraction(0)))
+#: Designated 1,000-person-day depot sheet on the 0.1 kg grid (kg; SPEC.md §11.4).
+BIO_DEPOT_SHEET = (Fraction(51), Fraction(349), Fraction(688, 5), Fraction(95, 2), Fraction(0),
+                   Fraction(8, 5), Fraction(0))
+#: Tight airlift ceiling (kg/person-day).
+TIGHT_BIO_MAX_KG = Fraction(14, 25)
+#: Case D1 adulterated cornmeal (aflatoxin interval, ppb) and rations (kg/person-day).
+CASE_D1_AFLATOXIN = (Fraction(3), Fraction(35))
+CASE_D_BIO = (
+    (Fraction(1, 10), Fraction(1, 4), Fraction(3, 20), Fraction(1, 20), Fraction(0),
+     Fraction(1, 500), Fraction(0)),
+    (Fraction(3, 10), Fraction(3, 20), Fraction(1, 50), Fraction(1, 25), Fraction(1, 25),
+     Fraction(1, 100), Fraction(0)),
+    (Fraction(3, 20), Fraction(1, 4), Fraction(13, 100), Fraction(1, 20), Fraction(0),
+     Fraction(1, 500), Fraction(0)),
+)
+#: Compact Shock S1 pure-lysine ray (18 rows; rows 5, 11, 12, 13, 17).
+COMPACT_SHOCK_RAY = tuple(Fraction(v) for v in (0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, Fraction(12, 5),
+                                                Fraction(9, 5), 15, 0, 0, 0, 36))
+#: Linear functionals on the five coordinates (Lean `bKcalK`, `bMoistureK`), read-only tuples.
+BIO_K = MappingProxyType({
+    "kcal": (Fraction(9000), Fraction(4000), Fraction(4000), Fraction(0), Fraction(0)),
+    "protein": (Fraction(0), Fraction(1), Fraction(0), Fraction(0), Fraction(0)),
+    "fat": (Fraction(1), Fraction(0), Fraction(0), Fraction(0), Fraction(0)),
+    "moisture": (Fraction(0), Fraction(0), Fraction(0), Fraction(0), Fraction(1)),
+})
+
+
+def bio_prot_share_k(p) -> tuple:
+    """Lean `bProtShareK p`: `k · c = 4000 prot - p · kcal` (100x the spec's `[-9, 36, -4]`)."""
+    p = Fraction(p)
+    return (-9000 * p, 4000 * (1 - p), -4000 * p, Fraction(0), Fraction(0))
+
+
+def bio_fat_share_k(f) -> tuple:
+    """Lean `bFatShareK f`: `k · c = 9000 fat - f · kcal` (10x the spec's `[747, -68, -68]`)."""
+    f = Fraction(f)
+    return (9000 * (1 - f), -4000 * f, -4000 * f, Fraction(0), Fraction(0))
+
+
+#: Frozen benchmark stocks (Lean `Phase8Witnesses.stocks7`), snapshot of
+#: data/biosecurity_ration_stocks.csv; `check_frozen_bio_depot_sheet` accepts only these (Tier 3).
+FROZEN_BIO_STOCKS = (
+    BioCommodity("wheat_flour", "cereal_wheat",
+                 ((Fraction(3, 250), Fraction(1, 40)),
+                  (Fraction(1, 10), Fraction(7, 50)),
+                  (Fraction(5, 8), Fraction(29, 40)),
+                  (Fraction(19, 500), Fraction(17, 250)),
+                  (Fraction(19, 200), Fraction(27, 200))),
+                 (Fraction(1, 100), Fraction(1, 50)),
+                 ((Fraction(12, 5), Fraction(18, 5)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(5)),
+                  (Fraction(100), Fraction(280))),
+                 Fraction(11, 20),
+                 (Fraction(9, 500), Fraction(3, 25), Fraction(17, 25), Fraction(13, 250), Fraction(23, 200)),
+                 Fraction(3, 200),
+                 (Fraction(3), Fraction(0), Fraction(2), Fraction(160))),
+    BioCommodity("cornmeal", "cereal_maize",
+                 ((Fraction(13, 500), Fraction(23, 500)),
+                  (Fraction(17, 250), Fraction(12, 125)),
+                  (Fraction(16, 25), Fraction(37, 50)),
+                  (Fraction(6, 125), Fraction(41, 500)),
+                  (Fraction(9, 100), Fraction(13, 100))),
+                 (Fraction(1, 125), Fraction(2, 125)),
+                 ((Fraction(9, 5), Fraction(27, 10)),
+                  (Fraction(60), Fraction(150)),
+                  (Fraction(3), Fraction(15)),
+                  (Fraction(20), Fraction(110))),
+                 Fraction(21, 50),
+                 (Fraction(9, 250), Fraction(41, 500), Fraction(139, 200), Fraction(13, 200), Fraction(11, 100)),
+                 Fraction(3, 250),
+                 (Fraction(11, 5), Fraction(100), Fraction(8), Fraction(60))),
+    BioCommodity("dried_lentils", "legume_pulse",
+                 ((Fraction(1, 125), Fraction(9, 500)),
+                  (Fraction(43, 200), Fraction(11, 40)),
+                  (Fraction(91, 200), Fraction(111, 200)),
+                  (Fraction(11, 125), Fraction(16, 125)),
+                  (Fraction(17, 200), Fraction(3, 25))),
+                 (Fraction(11, 500), Fraction(17, 500)),
+                 ((Fraction(15), Fraction(20)),
+                  (Fraction(0), Fraction(40)),
+                  (Fraction(0), Fraction(5)),
+                  (Fraction(0), Fraction(50))),
+                 Fraction(5, 4),
+                 (Fraction(3, 250), Fraction(49, 200), Fraction(101, 200), Fraction(27, 250), Fraction(51, 500)),
+                 Fraction(7, 250),
+                 (Fraction(35, 2), Fraction(20), Fraction(2), Fraction(20))),
+    BioCommodity("fortified_veg_oil", "oil_fortified",
+                 ((Fraction(99, 100), Fraction(499, 500)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(1, 1000), Fraction(1, 125))),
+                 (Fraction(0), Fraction(1, 500)),
+                 ((Fraction(0), Fraction(0)),
+                  (Fraction(5000), Fraction(12000)),
+                  (Fraction(0), Fraction(1)),
+                  (Fraction(0), Fraction(0))),
+                 Fraction(33, 20),
+                 (Fraction(249, 250), Fraction(0), Fraction(0), Fraction(0), Fraction(3, 1000)),
+                 Fraction(1, 1000),
+                 (Fraction(0), Fraction(9000), Fraction(0), Fraction(0))),
+    BioCommodity("refined_sugar", "sugar_staple",
+                 ((Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(124, 125), Fraction(499, 500)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(1, 1000), Fraction(3, 500))),
+                 (Fraction(0), Fraction(1, 500)),
+                 ((Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0))),
+                 Fraction(39, 50),
+                 (Fraction(0), Fraction(0), Fraction(249, 250), Fraction(0), Fraction(3, 1000)),
+                 Fraction(1, 1000),
+                 (Fraction(0), Fraction(0), Fraction(0), Fraction(0))),
+    BioCommodity("micronutrient_premix", "premix_fortif",
+                 ((Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(21, 50), Fraction(12, 25)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(7, 200), Fraction(13, 200))),
+                 (Fraction(47, 100), Fraction(53, 100)),
+                 ((Fraction(0), Fraction(0)),
+                  (Fraction(160000), Fraction(280000)),
+                  (Fraction(0), Fraction(2)),
+                  (Fraction(0), Fraction(0))),
+                 Fraction(18),
+                 (Fraction(0), Fraction(0), Fraction(9, 20), Fraction(0), Fraction(1, 20)),
+                 Fraction(1, 2),
+                 (Fraction(0), Fraction(220000), Fraction(0), Fraction(0))),
+    BioCommodity("microbial_protein", "resilient_protein",
+                 ((Fraction(9, 200), Fraction(3, 40)),
+                  (Fraction(29, 50), Fraction(33, 50)),
+                  (Fraction(11, 100), Fraction(17, 100)),
+                  (Fraction(9, 200), Fraction(3, 40)),
+                  (Fraction(9, 200), Fraction(3, 40))),
+                 (Fraction(1, 20), Fraction(7, 100)),
+                 ((Fraction(36), Fraction(44)),
+                  (Fraction(0), Fraction(0)),
+                  (Fraction(0), Fraction(1)),
+                  (Fraction(0), Fraction(0))),
+                 Fraction(24, 5),
+                 (Fraction(3, 50), Fraction(31, 50), Fraction(7, 50), Fraction(3, 50), Fraction(3, 50)),
+                 Fraction(3, 50),
+                 (Fraction(40), Fraction(0), Fraction(0), Fraction(0))),
+)
+
+
+def validate_bio_csv(csv_path: Path) -> list[dict[str, str]]:
+    """Biosecurity CSV contract: exact header columns (`BIO_HEADERS` plus an optional `notes`),
+    no surplus cells, clean identifiers (non-empty, unpadded, no quotes, backslashes or Unicode
+    control / format characters, not invisible or separator-only, distinct after NFC), known
+    roles, `0 <= min <= nom <= max <= 1` on the five proximate fractions and the residual,
+    `0 <= min <= nom <= max` on the four traces, cost >= 0, exact closure
+    (five nominals + residual_nom == 1), lysine containment (lysine_max <= 1000 protein_min),
+    Layer-1 quarantine (aflatoxin_max <= 20 ppb, don_max <= 1000 ppb) and a non-empty slab.
+    Every number becomes an exact `Fraction` before any comparison or sum.
+
+    Identifier boundary: this ingestion enforces full Unicode hygiene, whereas Lean
+    `bioTrimName` only trims ASCII `Char.isWhitespace` so that it reduces in the kernel."""
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Biosecurity CSV not found: {csv_path}")
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        header = next(csv.reader(handle), None)
+    if not header:
+        raise ValueError(f"Biosecurity CSV has no header row: {csv_path}")
+    names = [h.strip() for h in header]
+    if names != header or len(set(names)) != len(names) or any(not h for h in names):
+        raise ValueError(f"Biosecurity CSV header has blank, duplicate or padded columns: {csv_path}")
+    missing = [h for h in BIO_HEADERS if h not in names]
+    if missing:
+        raise ValueError(f"Biosecurity CSV header is missing column(s) {missing}: {csv_path}")
+    extra = [h for h in names if h not in BIO_HEADERS and h != "notes"]
+    if extra:
+        raise ValueError(f"Biosecurity CSV header has unknown column(s) {extra}: {csv_path}")
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    errors, seen = [], {}
+    if not rows:
+        errors.append("no commodity rows")
+    for idx, row in enumerate(rows, start=2):
+        if None in row:
+            errors.append(f"Row {idx}: surplus data cell(s) beyond the header")
+            continue
+        raw_name = row.get("commodity") or ""
+        name = raw_name.strip()
+        key = unicodedata.normalize("NFC", name)
+        if not name:
+            errors.append(f"Row {idx}: empty commodity name")
+        elif raw_name != name:
+            errors.append(f"Row {idx} ({name!r}): leading or trailing whitespace in name")
+        elif any(ch in '"\\' or unicodedata.category(ch) in ("Cc", "Cf") for ch in name):
+            errors.append(f"Row {idx} ({name!r}): quote, backslash, control or format character in name")
+        elif all(unicodedata.category(ch)[0] in ("C", "Z") for ch in name):
+            errors.append(f"Row {idx} ({name!r}): invisible or separator-only name")
+        elif key in seen:
+            errors.append(f"Row {idx} ({name!r}): duplicate commodity name (first on row {seen[key]})")
+        else:
+            seen[key] = idx
+        if (row.get("role") or "").strip() not in BIO_ROLES:
+            errors.append(f"Row {idx} ({name}): unknown role {row.get('role')!r}")
+        try:
+            vals = {f: tuple(Fraction(parse_decimal(row.get(f"{f}_{k}")))
+                             for k in ("min", "nom", "max"))
+                    for f in BIO_PROX + ("residual",) + BIO_TRACES}
+            cost = Fraction(parse_decimal(row.get("cost_per_kg")))
+        except ValueError as exc:
+            errors.append(f"Row {idx} ({name}): {exc}")
+            continue
+        for f in BIO_PROX + ("residual",):
+            lo, nom, hi = vals[f]
+            if not (0 <= lo <= nom <= hi <= 1):
+                errors.append(f"Row {idx} ({name}) {f}: invalid bounds [{lo}, {nom}, {hi}]")
+        for f in BIO_TRACES:
+            lo, nom, hi = vals[f]
+            if not (0 <= lo <= nom <= hi):
+                errors.append(f"Row {idx} ({name}) {f}: invalid trace bounds [{lo}, {nom}, {hi}]")
+        if cost < 0:
+            errors.append(f"Row {idx} ({name}): negative cost")
+        if sum((vals[f][1] for f in BIO_PROX), Fraction(0)) + vals["residual"][1] != 1:
+            errors.append(f"Row {idx} ({name}): five nominal fractions + residual_nom != 1")
+        if vals["lysine"][2] > 1000 * vals["protein"][0]:
+            errors.append(f"Row {idx} ({name}): lysine_max > 1000 * protein_min")
+        if vals["aflatoxin"][2] > BIO_CSV_MAX_AFLATOXIN:
+            errors.append(f"Row {idx} ({name}): aflatoxin_max > 20 ppb (Layer-1 quarantine)")
+        if vals["don"][2] > BIO_CSV_MAX_DON:
+            errors.append(f"Row {idx} ({name}): don_max > 1000 ppb (Layer-1 quarantine)")
+        s_lo, s_hi = 1 - vals["residual"][2], 1 - vals["residual"][0]
+        lo_sum = sum((vals[f][0] for f in BIO_PROX), Fraction(0))
+        hi_sum = sum((vals[f][2] for f in BIO_PROX), Fraction(0))
+        if not (s_lo <= s_hi and lo_sum <= s_hi and s_lo <= hi_sum):
+            errors.append(f"Row {idx} ({name}): empty proximate slab")
+    if errors:
+        raise ValueError("Biosecurity CSV validation failed:\n  " + "\n  ".join(errors))
+    return rows
+
+
+def load_bio_stocks(csv_path: Path) -> list[BioCommodity]:
+    out = []
+    for r in validate_bio_csv(csv_path):
+        def num(key):
+            return Fraction(parse_decimal(r[key]))
+
+        def iv(f):
+            return (num(f"{f}_min"), num(f"{f}_max"))
+        out.append(BioCommodity(r["commodity"], r["role"].strip(), tuple(iv(f) for f in BIO_PROX),
+                                iv("residual"), tuple(iv(f) for f in BIO_TRACES),
+                                num("cost_per_kg"), tuple(num(f"{f}_nom") for f in BIO_PROX),
+                                num("residual_nom"), tuple(num(f"{f}_nom") for f in BIO_TRACES)))
+    return out
+
+
+def bio_interval_valid(iv) -> bool:
+    """A two-element interval `lo <= hi` of rationals; never raises on a wrong arity or type."""
+    return (isinstance(iv, (tuple, list)) and len(iv) == 2
+            and all(isinstance(v, (Fraction, int)) for v in iv) and iv[0] <= iv[1])
+
+
+def bio_commodity_shape_valid(s) -> bool:
+    """Structural guard: a `BioCommodity` with a known role, exactly five two-ended proximate
+    intervals, a two-ended residual and exactly four two-ended trace intervals. Lean's five-field
+    `BioComp` has no sixth (or missing fifth) coordinate, so Python never truncates with `zip`."""
+    return (isinstance(s, BioCommodity) and isinstance(s.name, str) and isinstance(s.role, str)
+            and s.role in BIO_ROLES
+            and isinstance(s.comp, (tuple, list)) and len(s.comp) == 5
+            and all(bio_interval_valid(iv) for iv in s.comp)
+            and bio_interval_valid(s.residual)
+            and isinstance(s.traces, (tuple, list)) and len(s.traces) == 4
+            and all(bio_interval_valid(iv) for iv in s.traces)
+            and isinstance(s.cost, (Fraction, int)))
+
+
+def bio_slab(s: BioCommodity):
+    """(lo, hi, sumLo, sumHi) of Lean `BioCommodity.toSlabBox`. Raises ValueError unless there
+    are exactly five coordinates and every interval has two ends."""
+    comp = s.comp
+    if not isinstance(comp, (tuple, list)) or len(comp) != 5:
+        raise ValueError(f"commodity {s.name!r} must have exactly 5 proximate intervals")
+    for iv in (*comp, s.residual):
+        if not isinstance(iv, (tuple, list)) or len(iv) != 2:
+            raise ValueError(f"commodity {s.name!r} has an interval without two ends")
+    return ([iv[0] for iv in comp], [iv[1] for iv in comp], 1 - s.residual[1], 1 - s.residual[0])
+
+
+def bio_coeff(k) -> list:
+    """A five-coordinate linear functional; raises ValueError on any other length."""
+    k = list(k)
+    if len(k) != 5:
+        raise ValueError(f"biosecurity functional must have 5 coefficients, got {len(k)}")
+    return k
+
+
+def b_slab_upper(k, s: BioCommodity) -> Fraction:
+    k = bio_coeff(k)
+    lo, hi, s_lo, s_hi = bio_slab(s)
+    return slab_upper_vec(k, lo, hi, s_lo, s_hi)
+
+
+def b_slab_lower(k, s: BioCommodity) -> Fraction:
+    return -b_slab_upper([-v for v in bio_coeff(k)], s)
+
+
+def b_box_upper(k, s: BioCommodity) -> Fraction:
+    k = bio_coeff(k)
+    lo, hi, _, _ = bio_slab(s)
+    return box_upper(k, lo, hi)
+
+
+def b_box_lower(k, s: BioCommodity) -> Fraction:
+    return -b_box_upper([-v for v in bio_coeff(k)], s)
+
+
+def bio_limits_valid(lim: BioLimits) -> bool:
+    """Lean `checkBioLimitsValid`."""
+    return (0 < lim.min_ration_kg <= lim.max_ration_kg and lim.min_kcal >= 0
+            and 0 <= lim.min_prot_share <= 1 and 0 <= lim.min_fat_share <= 1
+            and lim.min_lysine_g >= 0 and 0 <= lim.min_vit_a_ug <= lim.max_vit_a_ug
+            and lim.max_don_ug >= 0 and 0 <= lim.max_moisture <= 1 and lim.max_sugar_kg >= 0
+            and lim.max_lot_aflatoxin_ppb >= 0 and lim.max_lot_don_ppb >= 0)
+
+
+def bio_trim(name: str) -> str:
+    """Lean `bioTrimName`: strip `Char.isWhitespace` (space, tab, CR, LF) at both ends."""
+    return name.strip(DAIRY_WS)
+
+
+def bio_line_valid(lim: BioLimits, s) -> bool:
+    """Lean `checkBioCommodityValid` (Layer-1 quarantine included; weight sign is checked on the
+    ration). Returns False, never raises, on a malformed shape."""
+    if not bio_commodity_shape_valid(s):
+        return False
+    lo, hi, s_lo, s_hi = bio_slab(s)
+    lys, vit_a, afl, don = s.traces
+    return (bool(bio_trim(s.name)) and s.cost >= 0
+            and all(unit_interval(iv) for iv in (*s.comp, s.residual))
+            and all(0 <= iv[0] <= iv[1] for iv in s.traces)
+            and lys[1] <= 1000 * s.comp[1][0]
+            and afl[1] <= lim.max_lot_aflatoxin_ppb and don[1] <= lim.max_lot_don_ppb
+            and all(a <= b for a, b in zip(lo, hi)) and s_lo <= s_hi
+            and sum(lo, Fraction(0)) <= s_hi and s_lo <= sum(hi, Fraction(0)))
+
+
+def bio_duplicates_consistent(ss) -> bool:
+    """Lean `checkBioDuplicatesConsistent`, on trimmed names."""
+    def meta(s):
+        return (s.role, s.comp, s.residual, s.traces, s.cost)
+    return all(bio_trim(a.name) != bio_trim(b.name) or meta(a) == meta(b) for a in ss for b in ss)
+
+
+def bio_stocks_valid(lim: BioLimits, caps, ss) -> bool:
+    """Lean `checkBioStocksValid`; strict lengths so `zip` never truncates."""
+    ss, caps = list(ss), [Fraction(c) for c in caps]
+    return (bio_limits_valid(lim) and len(caps) == len(ss) and all(c >= 0 for c in caps)
+            and all(bio_line_valid(lim, s) for s in ss) and bio_duplicates_consistent(ss))
+
+
+def require_bio_stocks(lim: BioLimits, caps, ss) -> None:
+    if not bio_stocks_valid(lim, caps, ss):
+        raise ValueError("invalid biosecurity stocks (limits, caps, shape, quarantine, bounds, "
+                         "duplicates or empty slab)")
+
+
+def bio_rows(lim: BioLimits, caps, ss, box: bool = False):
+    """Exact mirror of Lean `bioRow` / `bioBoxRow` (`11 + n` rows)."""
+    up, lo = (b_box_upper, b_box_lower) if box else (b_slab_upper, b_slab_lower)
+    ss, caps = list(ss), [Fraction(c) for c in caps]
+    n = len(ss)
+    rows = [([Fraction(-1)] * n, -lim.max_ration_kg), ([Fraction(1)] * n, lim.min_ration_kg),
+            ([lo(BIO_K["kcal"], s) for s in ss], lim.min_kcal),
+            ([lo(bio_prot_share_k(lim.min_prot_share), s) for s in ss], Fraction(0)),
+            ([lo(bio_fat_share_k(lim.min_fat_share), s) for s in ss], Fraction(0)),
+            ([s.traces[0][0] for s in ss], lim.min_lysine_g),
+            ([s.traces[1][0] for s in ss], lim.min_vit_a_ug),
+            ([-s.traces[1][1] for s in ss], -lim.max_vit_a_ug),
+            ([-s.traces[3][1] for s in ss], -lim.max_don_ug),
+            ([lim.max_moisture - up(BIO_K["moisture"], s) for s in ss], Fraction(0)),
+            ([Fraction(-1) if s.role == "sugar_staple" else Fraction(0) for s in ss],
+             -lim.max_sugar_kg)]
+    for j in range(n):
+        rows.append(([Fraction(-1) if i == j else Fraction(0) for i in range(n)],
+                     -caps[j] if j < len(caps) else Fraction(0)))
+    return rows
+
+
+def build_bio_lp(lim: BioLimits, caps, ss, box: bool = False, mass: bool = False) -> LP:
+    """Lean `buildBioSlabLP` / `buildBioBoxLP` / `buildBioMassLP` (unit objective)."""
+    ss = list(ss)
+    require_bio_stocks(lim, caps, ss)
+    rows = bio_rows(lim, caps, ss, box)
+    obj = [Fraction(1)] * len(ss) if mass else [s.cost for s in ss]
+    return LP([r[0] for r in rows], [r[1] for r in rows], obj)
+
+
+def nominal_bio(s: BioCommodity) -> BioCommodity:
+    """Lean `nominalBioCommodity`: point boxes at the nominals, residual `1 - sum`, point traces.
+    Raises ValueError unless there are five nominal fractions in [0, 1] with sum <= 1 and four
+    non-negative trace nominals."""
+    nom, tn = s.nominal, s.trace_nom
+    if not (isinstance(nom, (tuple, list)) and len(nom) == 5):
+        raise ValueError(f"commodity {s.name!r} must have exactly 5 nominal fractions")
+    if any(not 0 <= Fraction(v) <= 1 for v in nom) or sum((Fraction(v) for v in nom), Fraction(0)) > 1:
+        raise ValueError(f"commodity {s.name!r} has nominal fractions outside [0, 1] or sum > 1")
+    if not (isinstance(tn, (tuple, list)) and len(tn) == 4) or any(Fraction(v) < 0 for v in tn):
+        raise ValueError(f"commodity {s.name!r} must have four non-negative trace nominals")
+    rn = 1 - sum((Fraction(v) for v in nom), Fraction(0))
+    return replace(s, comp=tuple((Fraction(v), Fraction(v)) for v in nom), residual=(rn, rn),
+                   traces=tuple((Fraction(v), Fraction(v)) for v in tn))
+
+
+def evaluate_bio(lim: BioLimits, caps, ss, xs) -> str:
+    """Mirror of Lean `evaluateBio` on `bioRationOf ss xs`: "invalid" / "verified" /
+    "indeterminate"."""
+    ss, caps, xs = list(ss), [Fraction(c) for c in caps], [Fraction(x) for x in xs]
+    if not (len(xs) == len(ss) and all(x >= 0 for x in xs) and bio_stocks_valid(lim, caps, ss)):
+        return "invalid"
+    lhs = mat_vec([r[0] for r in bio_rows(lim, caps, ss)], xs)
+    ok = all(v >= r[1] for v, r in zip(lhs, bio_rows(lim, caps, ss)))
+    return "verified" if ok else "indeterminate"
+
+
+def bio_failed_rows(lim: BioLimits, caps, ss, xs, box: bool = False) -> list[int]:
+    rows = bio_rows(lim, caps, ss, box)
+    lhs = mat_vec([r[0] for r in rows], [Fraction(x) for x in xs])
+    return [i for i, (v, r) in enumerate(zip(lhs, rows)) if v < r[1]]
+
+
+def bio_depot_valid(ss, depot: BioDepotSpec) -> bool:
+    """Lean `checkBioDepotValid`."""
+    taus = depot.taus
+    return (isinstance(taus, (tuple, list)) and Fraction(depot.batch_persons) > 0
+            and len(taus) == len(list(ss)) and all(Fraction(t) >= 0 for t in taus))
+
+
+def build_bio_scale_lp(lim: BioLimits, caps, ss, depot: BioDepotSpec) -> LP:
+    """Mirror of Lean `buildBioScaleLP`: every row shifted by `sum |A_ij| tau_j`; the cap row of
+    a closed position (`tau = 0`) is raised to 0 when the shifted value is not positive. Raises
+    ValueError on inputs `checkBioScaleOptimal` rejects."""
+    ss = list(ss)
+    require_bio_stocks(lim, caps, ss)
+    if not bio_depot_valid(ss, depot):
+        raise ValueError("invalid depot spec (batch, tolerance count or sign)")
+    taus = [Fraction(t) for t in depot.taus]
+    out = []
+    for i, (a, rhs) in enumerate(bio_rows(lim, caps, ss)):
+        v = rhs + sum((qabs(aj) * t for aj, t in zip(a, taus)), Fraction(0))
+        if i >= 11 and taus[i - 11] == 0 and v <= 0:
+            v = Fraction(0)
+        out.append((a, v))
+    return LP([r[0] for r in out], [r[1] for r in out], [s.cost for s in ss])
+
+
+def bio_depot_inputs_valid(lim: BioLimits, caps, ss, depot: BioDepotSpec, masses) -> bool:
+    """Lean `checkBioDepotInputsValid`: one mass per stock, valid stocks and depot, the exact
+    non-negative MassBox (`P tau_j <= M_j`), closed bins (`tau_j = 0 -> M_j = 0`) and a positive
+    batch total. Copies its inputs; caller lists are never mutated."""
+    ss, masses = list(ss), [Fraction(m) for m in masses]
+    if len(masses) != len(ss) or not bio_stocks_valid(lim, caps, ss) or not bio_depot_valid(ss, depot):
+        return False
+    p, taus = Fraction(depot.batch_persons), [Fraction(t) for t in depot.taus]
+    return (all(p * t <= m and (t != 0 or m == 0) for m, t in zip(masses, taus))
+            and sum(masses, Fraction(0)) > 0)
+
+
+def bio_depot_failures(lim: BioLimits, caps, ss, depot: BioDepotSpec, masses) -> list[int]:
+    """Mirror of Lean `checkBioDepotRows`. Raises ValueError on malformed inputs."""
+    if not bio_depot_inputs_valid(lim, caps, ss, depot, masses):
+        raise ValueError("malformed depot batch inputs (see checkBioDepotInputsValid)")
+    ss, masses = list(ss), [Fraction(m) for m in masses]
+    p, taus = Fraction(depot.batch_persons), [Fraction(t) for t in depot.taus]
+    return [i for i, (a, rhs) in enumerate(bio_rows(lim, caps, ss))
+            if sum((lower_term(aj, m / p - t, m / p + t) for aj, m, t in zip(a, masses, taus)),
+                   Fraction(0)) < rhs]
+
+
+def check_bio_depot_batch(lim: BioLimits, caps, ss, depot: BioDepotSpec, masses) -> bool:
+    """Mirror of Lean `checkBioDepotBatch` (Tier 1, generic)."""
+    if not bio_depot_inputs_valid(lim, caps, ss, depot, masses):
+        return False
+    return not bio_depot_failures(lim, caps, ss, depot, masses)
+
+
+def bio_names_trimmed_distinct(ss) -> bool:
+    """Lean `checkBioNamesTrimmedDistinct`."""
+    ns = [bio_trim(s.name) for s in ss]
+    return all(ns) and len(set(ns)) == len(ns)
+
+
+def check_designated_bio_depot_batch(lim: BioLimits, caps, ss, depot: BioDepotSpec, masses) -> bool:
+    """Mirror of Lean `checkDesignatedBioDepotBatch` (Tier 2): `DEFAULT_BIO_LIMITS`,
+    `BASELINE_CAPS`, `DEFAULT_BIO_DEPOT`, canonical role order, distinct non-blank trimmed names,
+    0.1 kg grid and `check_bio_depot_batch`."""
+    ss, masses = list(ss), [Fraction(m) for m in masses]
+    return (lim == DEFAULT_BIO_LIMITS and tuple(Fraction(c) for c in caps) == BASELINE_CAPS
+            and depot == DEFAULT_BIO_DEPOT
+            and all(bio_commodity_shape_valid(s) for s in ss)
+            and tuple(s.role for s in ss) == CANONICAL_BIO_ROLES
+            and bio_names_trimmed_distinct(ss)
+            and all((m * 10).denominator == 1 for m in masses)
+            and check_bio_depot_batch(lim, caps, ss, depot, masses))
+
+
+def check_frozen_bio_depot_sheet(ss, masses) -> bool:
+    """Mirror of Lean `checkFrozenBioDepotSheet` (Tier 3): the stocks must be exactly
+    `FROZEN_BIO_STOCKS` (Lean `stocks7`), then the designated check."""
+    return (tuple(ss) == FROZEN_BIO_STOCKS and len(masses) == 7
+            and check_designated_bio_depot_batch(DEFAULT_BIO_LIMITS, BASELINE_CAPS, ss,
+                                                 DEFAULT_BIO_DEPOT, masses))
+
+
+def lean_iv(iv) -> str:
+    return f"⟨{q(iv[0])}, {q(iv[1])}⟩"
+
+
+def lean_bio(s: BioCommodity) -> str:
+    ivs = ", ".join(lean_iv(iv) for iv in (*s.comp, s.residual, *s.traces))
+    return f"⟨{lean_str(s.name)}, .{BIO_ROLES[s.role]}, {ivs}, {q(s.cost)}⟩"
+
+
+def lean_bio_nom(comp, traces) -> str:
+    return "⟨⟨" + ", ".join(q(v) for v in comp) + "⟩, " + ", ".join(q(v) for v in traces) + "⟩"
+
+
+def run_pipeline_phase8(csv_path: Path, emit: Path) -> dict:
+    import re
+    lim, base = DEFAULT_BIO_LIMITS, BASELINE_CAPS
+    ss = load_bio_stocks(csv_path)
+    noms = [nominal_bio(s) for s in ss]
+    nom = solve_exact(build_bio_lp(lim, base, noms))
+    boxc = solve_exact(build_bio_lp(lim, base, ss, box=True))
+    slab = solve_exact(build_bio_lp(lim, base, ss))
+    box_failed = bio_failed_rows(lim, base, ss, slab.x, box=True)
+    tight = replace(lim, max_ration_kg=TIGHT_BIO_MAX_KG)
+    tight_box = build_bio_lp(tight, base, ss, box=True)
+    if highs(tight_box).status != 2:
+        raise ValueError("tight-airlift box LP is not infeasible")
+    tight_ray = farkas_ray(tight_box)
+    tight_slab = solve_exact(build_bio_lp(tight, base, ss))
+    # Case B: nominal optimum on adverse COA traces (nominal proximate lots).
+    lots_b = [(s.nominal, (s.traces[0][0], s.traces[1][0], s.traces[2][1], s.traces[3][1]))
+              for s in ss]
+    b_don = dot([s.traces[3][1] for s in ss], nom.x)
+    b_vita = dot([s.traces[1][0] for s in ss], nom.x)
+    b_lys = dot([s.traces[0][0] for s in ss], nom.x)
+    b_failed = bio_failed_rows(lim, base, ss, nom.x)
+    slab_don = dot([s.traces[3][1] for s in ss], slab.x)
+    slab_vita = dot([s.traces[1][0] for s in ss], slab.x)
+    slab_lys = dot([s.traces[0][0] for s in ss], slab.x)
+    shock_lp = build_bio_lp(lim, SHOCK_CAPS, ss)
+    if highs(shock_lp).status != 2:
+        raise ValueError("Shock S1 LP is not infeasible")
+    shock_ray = farkas_ray(shock_lp)
+    rescue = solve_exact(build_bio_lp(lim, RESCUE_CAPS, ss))
+    mass = solve_exact(build_bio_lp(lim, RESCUE_CAPS, ss, mass=True))
+    scale = solve_exact(build_bio_scale_lp(lim, base, ss, DEFAULT_BIO_DEPOT))
+    taus = list(DEFAULT_BIO_DEPOT.taus)
+    exact_domain = all(x >= t for x, t in zip(scale.x, taus))
+    sheet = list(BIO_DEPOT_SHEET)
+    if not check_designated_bio_depot_batch(lim, base, ss, DEFAULT_BIO_DEPOT, sheet):
+        raise ValueError("designated depot sheet fails")
+    p = DEFAULT_BIO_DEPOT.batch_persons
+    lo_w = [m / p - t for m, t in zip(sheet, taus)]
+    hi_w = [m / p + t for m, t in zip(sheet, taus)]
+    sheet_cost = dot([s.cost for s in ss], sheet) / p
+    worst_don = dot([s.traces[3][1] for s in ss], hi_w)
+    worst_vita = dot([s.traces[1][0] for s in ss], lo_w)
+    worst_kcal = dot([b_slab_lower(BIO_K["kcal"], s) for s in ss], lo_w)
+    corn_d1 = replace(ss[1], traces=(ss[1].traces[0], ss[1].traces[1], CASE_D1_AFLATOXIN,
+                                     ss[1].traces[3]))
+    d1 = list(CASE_D_BIO[0])
+    afl_hi = [s.traces[2][1] for s in ss]
+    afl_hi[1] = CASE_D1_AFLATOXIN[1]
+    d1_avg = dot(afl_hi, d1) / sum(d1, Fraction(0))
+    d1_verdict = evaluate_bio(lim, base, [ss[0], corn_d1] + ss[2:], d1)
+    d2_failed = [bio_failed_rows(lim, base, ss, x) for x in CASE_D_BIO[1:]]
+    d2b_don = dot([s.traces[3][1] for s in ss], CASE_D_BIO[2])
+
+    def f6(v):
+        return f"{float(v):.6f}"
+
+    def rows(v):
+        return "[" + ", ".join(str(i) for i in v) + "]"
+    tok = {
+        "stocks": ",\n  ".join(lean_bio(s) for s in ss),
+        "noms": ",\n  ".join(lean_bio_nom(s.nominal, s.trace_nom) for s in ss),
+        "nominal": lean_cert(nom), "nominal_obj": q(nom.obj), "nominal_float": f6(nom.obj),
+        "box": lean_cert(boxc), "box_obj": q(boxc.obj), "box_float": f6(boxc.obj),
+        "slab": lean_cert(slab), "slab_obj": q(slab.obj), "slab_float": f6(slab.obj),
+        "box_por": q(boxc.obj - nom.obj), "slab_por": q(slab.obj - nom.obj),
+        "saving": q(boxc.obj - slab.obj), "saving_float": f6(boxc.obj - slab.obj),
+        "box_failed": rows(box_failed),
+        "tight_kg": q(TIGHT_BIO_MAX_KG), "tight_ray": qlist(tight_ray),
+        "tight": lean_cert(tight_slab), "tight_obj": q(tight_slab.obj),
+        "tight_float": f6(tight_slab.obj),
+        "lots_b": ",\n  ".join(lean_bio_nom(c, t) for c, t in lots_b),
+        "b_don": q(b_don), "b_vita": q(b_vita), "b_lys": q(b_lys), "b_failed": rows(b_failed),
+        "slab_don": q(slab_don), "slab_vita": q(slab_vita), "slab_lys": q(slab_lys),
+        "shock_ray": qlist(shock_ray),
+        "rescue": lean_cert(rescue), "rescue_obj": q(rescue.obj), "rescue_float": f6(rescue.obj),
+        "shock_cost": q(rescue.obj - slab.obj), "shock_cost_float": f6(rescue.obj - slab.obj),
+        "mass": lean_cert(mass), "mass_obj": q(mass.obj), "mass_float": f6(mass.obj),
+        "scale": lean_cert(scale), "scale_obj": q(scale.obj), "scale_float": f6(scale.obj),
+        "sheet": qlist(sheet), "sheet_cost": q(sheet_cost), "sheet_float": f6(sheet_cost),
+        "worst_don": q(worst_don), "worst_vita": q(worst_vita), "worst_kcal": q(worst_kcal),
+        "don_margin": q(lim.max_don_ug - worst_don), "vita_margin": q(worst_vita - lim.min_vit_a_ug),
+        "kcal_margin": q(worst_kcal - lim.min_kcal),
+        "corn_d1": lean_bio(corn_d1), "d1": qlist(d1), "d1_avg": q(d1_avg),
+        "d2a": qlist(CASE_D_BIO[1]), "d2b": qlist(CASE_D_BIO[2]),
+        "d2a_failed": rows(d2_failed[0]), "d2b_failed": rows(d2_failed[1]), "d2b_don": q(d2b_don),
+    }
+    if tuple(ss) == FROZEN_BIO_STOCKS:
+        tok["provenance"] = "data/biosecurity_ration_stocks.csv"
+    else:
+        tok["provenance"] = (f"{csv_path.name} (CUSTOM CSV, differs from FROZEN_BIO_STOCKS; "
+                             "stocks7 reflects caller inputs, not the frozen benchmark)")
+    pattern = re.compile(r"@@([a-z0-9_]+)@@")
+    placeholders = set(pattern.findall(LEAN_TEMPLATE_P8))
+    if placeholders != set(tok):
+        raise ValueError(f"template/token mismatch: missing {sorted(placeholders - set(tok))}, "
+                         f"unused {sorted(set(tok) - placeholders)}")
+    # Single pass over the template only: substituted text (e.g. a name containing `@@x@@`)
+    # is never rescanned.
+    text = pattern.sub(lambda m: str(tok[m.group(1)]), LEAN_TEMPLATE_P8)
+    with emit.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return {"nominal_obj": nom.obj, "box_obj": boxc.obj, "slab_obj": slab.obj, "slab_x": slab.x,
+            "nominal_x": nom.x, "box_por": boxc.obj - nom.obj, "slab_por": slab.obj - nom.obj,
+            "saving": boxc.obj - slab.obj, "box_failed_rows": box_failed, "tight_ray": tight_ray,
+            "tight_obj": tight_slab.obj, "b_don": b_don, "b_vita": b_vita, "b_lys": b_lys,
+            "b_failed_rows": b_failed, "slab_don": slab_don, "slab_vita": slab_vita,
+            "slab_lys": slab_lys, "shock_ray": shock_ray, "rescue_obj": rescue.obj,
+            "shock_cost": rescue.obj - slab.obj, "mass_obj": mass.obj, "scale_obj": scale.obj,
+            "scale_x": scale.x, "exact_domain": exact_domain, "sheet_cost": sheet_cost,
+            "worst_don": worst_don, "worst_vita": worst_vita, "worst_kcal": worst_kcal,
+            "d1_avg": d1_avg, "d1_verdict": d1_verdict, "d2_failed_rows": d2_failed,
+            "d2b_don": d2b_don}
+
+
+LEAN_TEMPLATE_P8 = """-- GENERATED by python/solve_and_emit.py --emit-phase8 from @@provenance@@.
+-- Do not edit by hand. Phase 8 (SPEC.md §11, Option 8A): a biosecurity supply-shock emergency
+-- ration with two-layer mycotoxin defense on the untouched SlabCore. Every depot commodity lot
+-- has five disjoint proximate fractions closed by a residual ash interval, plus four trace
+-- intervals (lysine g/kg, vitamin A µg RAE/kg, total aflatoxins ppb, DON ppb). Weights are free
+-- kg per person-day. `Lbio` is the modeled baseline: Sphere Handbook 2018 (2,100 kcal, 10%
+-- protein and 17% fat energy, 500 µg RAE), WHO/FAO/UNU 2007 lysine 1.8 g, NASEM 2001 vitamin A
+-- UL 3,000 µg, WHO 2015 sugar 50 g, FDA CPG 555.400 per-lot aflatoxin 20 ppb (no blending down),
+-- FDA 2010 per-lot DON 1 ppm, JECFA 2010 DON PMTDI 60 µg/day. COA intervals in
+-- data/biosecurity_ration_stocks.csv are synthetic benchmark assumptions.
+-- Trusted, not proved: supplier COA honesty and mycotoxin sampling variance, DIAAS / PDCAAS,
+-- cooking losses and water safety, modified DON and unmodeled toxins, preformed versus carotenoid
+-- vitamin A, a 60 kg reference adult, micronutrients beyond vitamin A, spoilage outside the COA
+-- bounds, and depot scoop errors outside ± P τ.
+-- HiGHS only chooses a basis; exact rational certificates are rebuilt in Python and re-checked
+-- by the kernel. Units: USD per person-day; depot sheets in kg per 1,000 person-days.
+import RobustFormulation.BiosecurityRation
+
+namespace RobustFormulation.Phase8Witnesses
+open RobustFormulation
+
+set_option maxHeartbeats 16000000
+
+/-- Depot stocks from the biosecurity CSV (canonical order: wheat flour, cornmeal, dried lentils,
+    fortified oil, refined sugar, micronutrient premix, microbial protein). -/
+def stocks7 : List BioCommodity := [
+  @@stocks@@]
+
+/-- Nominal lots (five fractions; lysine, vitamin A, aflatoxin, DON). -/
+def nomsBio : List BioNom := [
+  @@noms@@]
+
+/-- The designated limits. -/
+def Lbio : BioLimits := defaultBioLimits
+
+/-! ## Optimal certificates and the Price of Robustness (`baselineCaps`) -/
+
+/-- Nominal optimum: $@@nominal_float@@/person-day. -/
+def nominalCert : PrimalDualCert := @@nominal@@
+/-- Independent-box optimum: $@@box_float@@/person-day. -/
+def boxCert : PrimalDualCert := @@box@@
+/-- `SlabBox 5` optimum: $@@slab_float@@/person-day. -/
+def slabCert : PrimalDualCert := @@slab@@
+
+theorem nominal_optimal :
+    checkBioSlabOptimal Lbio baselineCaps (nominalBioCommodities stocks7 nomsBio) nominalCert =
+      true := by
+  decide +kernel
+theorem box_optimal : checkBioBoxOptimal Lbio baselineCaps stocks7 boxCert = true := by
+  decide +kernel
+theorem slab_optimal : checkBioSlabOptimal Lbio baselineCaps stocks7 slabCert = true := by
+  decide +kernel
+
+/-- Designated Price of Robustness check: bound to `Lbio`, `baselineCaps`, `stocks7`, `nomsBio`,
+    `ε = 0`. -/
+def checkDesignatedBioPoR (rob nom : PrimalDualCert) : Bool :=
+  checkBioSlabPoR Lbio baselineCaps stocks7 nomsBio rob nom
+
+theorem designated_bio_bindings :
+    checkDesignatedBioPoR = checkBioSlabPoR defaultBioLimits baselineCaps stocks7 nomsBio := rfl
+theorem bio_designated_por_certified : checkDesignatedBioPoR slabCert nominalCert = true := by
+  decide +kernel
+
+theorem bio_nominal_value : nominalCert.primalObj = @@nominal_obj@@ := by decide +kernel
+theorem bio_box_value : boxCert.primalObj = @@box_obj@@ := by decide +kernel
+theorem bio_slab_value : slabCert.primalObj = @@slab_obj@@ := by decide +kernel
+theorem bio_box_por : boxCert.primalObj - nominalCert.primalObj = @@box_por@@ := by decide +kernel
+theorem bio_slab_por : slabCert.primalObj - nominalCert.primalObj = @@slab_por@@ := by
+  decide +kernel
+/-- Box over-conservatism removed by the slab: $@@saving_float@@/person-day. -/
+theorem bio_box_saving : boxCert.primalObj - slabCert.primalObj = @@saving@@ := by decide +kernel
+
+/-! ## Slab versus independent box -/
+
+def slabRation : BioRation := bioRationOf stocks7 (Vec.ofList slabCert.primal)
+
+theorem separation_slab_verified : evaluateFrozenBioBenchmark slabRation = .verified := by
+  decide +kernel
+theorem separation_box_indeterminate : evaluateBioBox Lbio baselineCaps slabRation = .indeterminate := by
+  decide +kernel
+/-- The slab optimum fails only the independent-box energy row. -/
+theorem separation_box_failed_rows :
+    (List.range 18).filter (fun i => !decide ((buildBioBoxLP Lbio baselineCaps stocks7).b i ≤
+      mulVec (buildBioBoxLP Lbio baselineCaps stocks7).A 7 (Vec.ofList slabCert.primal) i)) =
+      @@box_failed@@ := by
+  decide +kernel
+theorem slabRation_compliant : BioSlabCompliant Lbio baselineCaps slabRation :=
+  evaluateFrozenBioBenchmark_verified_sound _ separation_slab_verified
+/-- **Anti-blending on the benchmark.** Every admissible realization of the slab optimum has a
+    weighted-average aflatoxin of at most 20 ppb. -/
+theorem slabRation_avgAflatoxin_le :
+    ∀ r lys vitA afl don, RealizesBio slabRation r → RealizesTr (·.lysine) slabRation lys →
+      RealizesTr (·.vitA) slabRation vitA → RealizesTr (·.aflatoxin) slabRation afl →
+      RealizesTr (·.don) slabRation don →
+      bTrSum slabRation afl / bWeightSum slabRation ≤ 20 := by
+  intro r lys vitA afl don hr hl hv ha hd
+  have hpos : 0 < bWeightSum slabRation := by decide +kernel
+  exact bioCompliant_avgAflatoxin_le (slabRation_compliant r lys vitA afl don hr hl hv ha hd) hpos
+
+/-! ## Tight airlift (@@tight_kg@@ kg/person-day): box infeasible, slab verified -/
+
+def LtightKg : BioLimits := { Lbio with maxRationKg := @@tight_kg@@ }
+def tightBoxRay : FarkasCert := ⟨@@tight_ray@@⟩
+/-- Tight-airlift slab optimum: $@@tight_float@@/person-day. -/
+def tightCert : PrimalDualCert := @@tight@@
+
+theorem tightKg_box_ray_checks :
+    checkFarkasIneq (buildBioBoxLP LtightKg baselineCaps stocks7).m
+      (buildBioBoxLP LtightKg baselineCaps stocks7).n (buildBioBoxLP LtightKg baselineCaps stocks7).A
+      (buildBioBoxLP LtightKg baselineCaps stocks7).b tightBoxRay = true := by
+  decide +kernel
+theorem tightKg_no_box_ration :
+    ∀ x : Vec, ¬ BioBoxEndpoints LtightKg baselineCaps (bioRationOf stocks7 x) :=
+  bioBoxLP_farkas_sound tightKg_box_ray_checks
+theorem tightKg_slab_optimal : checkBioSlabOptimal LtightKg baselineCaps stocks7 tightCert = true := by
+  decide +kernel
+theorem tightKg_slab_value : tightCert.primalObj = @@tight_obj@@ := by decide +kernel
+theorem tightKg_slab_verified :
+    evaluateBio LtightKg baselineCaps (bioRationOf stocks7 (Vec.ofList tightCert.primal)) =
+      .verified := by
+  decide +kernel
+
+/-! ## Case B: the nominal optimum on an adverse COA lot -/
+
+def nominalRation : BioRation := bioRationOf stocks7 (Vec.ofList nominalCert.primal)
+
+/-- Admissible adverse lots: nominal proximate fractions, lysine and vitamin A at their COA floor,
+    aflatoxin and DON at their COA ceiling (storage degradation plus a chronic toxin load). -/
+def caseBLots : List BioNom := [
+  @@lots_b@@]
+
+theorem caseB_lots_admissible : checkNominalBioInSlab stocks7 caseBLots = true := by
+  decide +kernel
+theorem caseB_nominal_don : bTrSum nominalRation (caseBLots.map (·.don)) = @@b_don@@ := by
+  decide +kernel
+theorem caseB_nominal_vitA : bTrSum nominalRation (caseBLots.map (·.vitA)) = @@b_vita@@ := by
+  decide +kernel
+theorem caseB_nominal_lysine : bTrSum nominalRation (caseBLots.map (·.lysine)) = @@b_lys@@ := by
+  decide +kernel
+/-- The nominal optimum fails energy (slab floor), lysine, vitamin A and DON on the real stocks. -/
+theorem caseB_nominal_failed_rows :
+    (List.range 18).filter (fun i => !decide ((buildBioSlabLP Lbio baselineCaps stocks7).b i ≤
+      mulVec (buildBioSlabLP Lbio baselineCaps stocks7).A 7 (Vec.ofList nominalCert.primal) i)) =
+      @@b_failed@@ := by
+  decide +kernel
+theorem caseB_nominal_indeterminate : evaluateFrozenBioBenchmark nominalRation = .indeterminate := by
+  decide +kernel
+/-- The adverse lots break the JECFA DON row for the nominal optimum. -/
+theorem caseB_nominal_not_compliant : ¬ BioSlabCompliant Lbio baselineCaps nominalRation := by
+  intro h
+  have R := checkNominalBioInSlab_realizes caseB_lots_admissible (Vec.ofList nominalCert.primal)
+  have hc := h _ _ _ _ _ R.1 R.2.1 R.2.2.1 R.2.2.2.1 R.2.2.2.2
+  have hd := hc.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have e := caseB_nominal_don
+  have c : Lbio.maxDonUg = 60 := rfl
+  have g : (60 : Rat) < @@b_don@@ := by decide +kernel
+  rw [c] at hd
+  grind
+/-- The slab optimum survives every admissible lot: its worst DON, vitamin A and lysine. -/
+theorem caseB_slab_worst :
+    bLinSum (fun s => s.don.hi) slabRation = @@slab_don@@ ∧
+    bLinSum (fun s => s.vitA.lo) slabRation = @@slab_vita@@ ∧
+    bLinSum (fun s => s.lysine.lo) slabRation = @@slab_lys@@ := by
+  decide +kernel
+
+/-! ## Shock S1 / Case C: legume quarantine (`shockCaps`) is infeasible -/
+
+def shockRay : FarkasCert := ⟨@@shock_ray@@⟩
+
+theorem shock_ray_checks :
+    checkFarkasIneq (buildBioSlabLP Lbio shockCaps stocks7).m (buildBioSlabLP Lbio shockCaps stocks7).n
+      (buildBioSlabLP Lbio shockCaps stocks7).A (buildBioSlabLP Lbio shockCaps stocks7).b shockRay =
+      true := by
+  decide +kernel
+theorem shock_no_ration : ∀ x : Vec, ¬ BioSlabEndpoints Lbio shockCaps (bioRationOf stocks7 x) :=
+  bioSlabLP_farkas_sound shock_ray_checks
+theorem shock_verdict :
+    evaluateBioWithFarkas Lbio shockCaps stocks7 [0, 0, 0, 0, 0, 0, 0] shockRay = .infeasible := by
+  decide +kernel
+
+/-! ## Rescue R1: microbial-protein countermeasure (`rescueCaps`) -/
+
+/-- Rescue min-cost optimum: $@@rescue_float@@/person-day. -/
+def rescueCert : PrimalDualCert := @@rescue@@
+/-- Rescue minimum airlift mass: @@mass_float@@ kg/person-day. -/
+def massCert : PrimalDualCert := @@mass@@
+
+theorem rescue_optimal : checkBioSlabOptimal Lbio rescueCaps stocks7 rescueCert = true := by
+  decide +kernel
+theorem rescue_value : rescueCert.primalObj = @@rescue_obj@@ := by decide +kernel
+theorem rescue_verified :
+    evaluateBio Lbio rescueCaps (bioRationOf stocks7 (Vec.ofList rescueCert.primal)) = .verified := by
+  decide +kernel
+/-- **Cost of Shock** (rescue optimum minus the baseline slab optimum): $@@shock_cost_float@@
+    per person-day. -/
+theorem cost_of_shock : rescueCert.primalObj - slabCert.primalObj = @@shock_cost@@ := by
+  decide +kernel
+theorem mass_optimal : checkBioMassOptimal Lbio rescueCaps stocks7 massCert = true := by
+  decide +kernel
+theorem mass_value : massCert.primalObj = @@mass_obj@@ := by decide +kernel
+
+/-! ## 1,000-person-day depot scale -/
+
+/-- Weighed continuous optimum: $@@scale_float@@/person-day. -/
+def scaleCert : PrimalDualCert := @@scale@@
+
+theorem scale_optimal :
+    checkBioScaleOptimal Lbio baselineCaps stocks7 defaultBioDepot scaleCert = true := by
+  decide +kernel
+theorem scale_value : scaleCert.primalObj = @@scale_obj@@ := by decide +kernel
+/-- Exact weighing domain: `x j ≥ τ j` on every bin, and the closed sugar and microbial-protein
+    bins are exactly zero. -/
+theorem scale_exact_domain :
+    allLt 7 (fun j => decide (Vec.ofList defaultBioDepot.taus j ≤ Vec.ofList scaleCert.primal j))
+      = true ∧ Vec.ofList scaleCert.primal 4 = 0 ∧ Vec.ofList scaleCert.primal 6 = 0 := by
+  decide +kernel
+
+/-- Designated 1,000-person-day depot sheet on the 0.1 kg grid (kg): $@@sheet_float@@
+    per person-day. -/
+def bioDepotSheet : List Rat := @@sheet@@
+
+theorem depot_generic_verified :
+    evaluateBioDepotBatch Lbio baselineCaps stocks7 defaultBioDepot bioDepotSheet = .verified := by
+  decide +kernel
+theorem depot_designated_verified :
+    evaluateDesignatedBioDepotBatch Lbio baselineCaps stocks7 defaultBioDepot bioDepotSheet =
+      .verified := by
+  decide +kernel
+theorem depot_cost :
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.costPerKg) 0 stocks7 j * Vec.ofList bioDepotSheet j) /
+      1000 = @@sheet_cost@@ := by
+  decide +kernel
+theorem depot_exact_box :
+    allLt 7 (fun j => decide (defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j ≤
+      Vec.ofList bioDepotSheet j)) = true := by
+  decide +kernel
+/-- Worst DON (`@@worst_don@@` µg), vitamin A (`@@worst_vita@@` µg RAE) and energy
+    (`@@worst_kcal@@` kcal) per person-day over the per-person weighing box. -/
+theorem depot_worst_case :
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.don.hi) 0 stocks7 j *
+      bioDepotHi defaultBioDepot bioDepotSheet j) = @@worst_don@@ ∧
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.vitA.lo) 0 stocks7 j *
+      bioDepotLo defaultBioDepot bioDepotSheet j) = @@worst_vita@@ ∧
+    vsum 7 (fun j => bRowOfFrom (fun _ s => bKcalK.bSlabLower s) 0 stocks7 j *
+      bioDepotLo defaultBioDepot bioDepotSheet j) = @@worst_kcal@@ := by
+  decide +kernel
+theorem depot_margins :
+    (60 : Rat) - @@worst_don@@ = @@don_margin@@ ∧ (@@worst_vita@@ : Rat) - 500 = @@vita_margin@@ ∧
+    (@@worst_kcal@@ : Rat) - 2100 = @@kcal_margin@@ := by
+  decide +kernel
+
+/-- **Depot soundness.** Every weighing within ±1 kg (wheat, maize, lentils), ±0.2 kg (oil) and
+    ±0.02 kg (premix) of the sheet, with the sugar and microbial-protein chutes closed, every
+    residual-closed lot in its COA box and every admissible trace concentration meet the modeled
+    baseline for each of the 1,000 rations. Every corner of the weighing box is non-negative
+    (`P τ j ≤ M j`), so the box is exactly the physical weighing set. The binding margin is
+    thin: the worst weighing gives `@@worst_don@@` µg DON per person-day against the JECFA
+    `60` µg PMTDI, a margin of `@@don_margin@@` µg. Out-of-box sensitivity: wheat flour
+    (280 ppb DON ceiling) weighed a further `1/28` kg ≈ 35.714 g above its box across the
+    1,000 rations reaches exactly 60 µg (35 g still passes, 36 g fails; Phase8Regressions
+    `wheat_sensitivity`). Homogeneous mixing, scale calibration and scoop errors outside the box
+    are trusted, not modeled. -/
+theorem bio_depot_sound :
+    ∀ m : Vec, (∀ j < stocks7.length,
+        Vec.ofList bioDepotSheet j - defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j ≤
+          m j ∧
+        m j ≤ Vec.ofList bioDepotSheet j +
+          defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j) →
+      BioSlabCompliant Lbio baselineCaps
+        (bioRationOf stocks7 (fun j => m j / defaultBioDepot.batchPersons)) :=
+  checkBioDepotBatch_sound (evaluateBioDepotBatch_verified_sound depot_generic_verified)
+
+/-! ## Frozen depot sheet (Tier 3): bound to `Lbio`, `baselineCaps`, `stocks7`, `defaultBioDepot` -/
+
+/-- Tier 3: certifies **any** valid 0.1 kg-grid 1,000-person-day depot sheet over the frozen
+    stocks `stocks7`, with `Lbio`, `baselineCaps` and `defaultBioDepot`; it is not equality to the
+    single vector `bioDepotSheet`. Commodity identity behind `stocks7` remains a trusted input. -/
+def checkFrozenBioDepotSheet (masses : List Rat) : Bool :=
+  decide (masses.length = 7) &&
+    checkDesignatedBioDepotBatch Lbio baselineCaps stocks7 defaultBioDepot masses
+
+/-- Verdict form of `checkFrozenBioDepotSheet` (any valid sheet over `stocks7`, not one vector). -/
+def evaluateFrozenBioDepotSheet (masses : List Rat) : Verdict :=
+  evaluateDesignatedBioDepotBatch Lbio baselineCaps stocks7 defaultBioDepot masses
+
+theorem frozen_bio_depot_verified : evaluateFrozenBioDepotSheet bioDepotSheet = .verified := by
+  decide +kernel
+
+theorem checkFrozenBioDepotSheet_sound {masses : List Rat}
+    (h : checkFrozenBioDepotSheet masses = true) :
+    masses.length = 7 ∧ checkBioOnGrid 10 masses = true ∧
+    ∀ m : Vec, (∀ j < stocks7.length,
+        Vec.ofList masses j - defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j) →
+      BioSlabCompliant Lbio baselineCaps
+        (bioRationOf stocks7 (fun j => m j / defaultBioDepot.batchPersons)) := by
+  simp only [checkFrozenBioDepotSheet, Bool.and_eq_true, decide_eq_true_eq] at h
+  have s := checkDesignatedBioDepotBatch_sound h.2
+  exact ⟨h.1, s.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2⟩
+
+theorem evaluateFrozenBioDepotSheet_verified_sound {masses : List Rat}
+    (h : evaluateFrozenBioDepotSheet masses = .verified) : checkFrozenBioDepotSheet masses = true := by
+  have hc := evaluateDesignatedBioDepotBatch_verified_sound h
+  simp only [checkFrozenBioDepotSheet, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨checkDesignatedBioDepotBatch_length hc, hc⟩
+
+/-! ## Case D: food-defense rejections -/
+
+/-- Adulterated cornmeal: total aflatoxins up to 35 ppb (over the 20 ppb per-lot limit). -/
+def cornmealD1 : BioCommodity := @@corn_d1@@
+def stocksD1 : List BioCommodity := stocks7.set 1 cornmealD1
+/-- D1: a blend whose average aflatoxin would be under 20 ppb. -/
+def caseD1 : List Rat := @@d1@@
+/-- D2a: wheat-heavy, lentil-light, premix-heavy blend. -/
+def caseD2a : List Rat := @@d2a@@
+/-- D2b: every lot clears the 1 ppm DON screen, the diet does not. -/
+def caseD2b : List Rat := @@d2b@@
+
+theorem caseD1_lot_quarantined : checkBioCommodityValid Lbio cornmealD1 = false := by
+  decide +kernel
+/-- Layer 1: the adulterated lot is rejected before blending, even though the blend would
+    average `@@d1_avg@@` ppb. -/
+theorem caseD1_invalid :
+    evaluateBio Lbio baselineCaps (bioRationOf stocksD1 (Vec.ofList caseD1)) = .invalid := by
+  decide +kernel
+theorem caseD1_blend_average :
+    bLinSum (fun s => s.aflatoxin.hi) (bioRationOf stocksD1 (Vec.ofList caseD1)) /
+      bWeightSum (bioRationOf stocksD1 (Vec.ofList caseD1)) = @@d1_avg@@ ∧
+    (@@d1_avg@@ : Rat) ≤ 20 := by
+  decide +kernel
+theorem caseD2a_failed_rows :
+    (List.range 18).filter (fun i => !decide ((buildBioSlabLP Lbio baselineCaps stocks7).b i ≤
+      mulVec (buildBioSlabLP Lbio baselineCaps stocks7).A 7 (Vec.ofList caseD2a) i)) =
+      @@d2a_failed@@ := by
+  decide +kernel
+theorem caseD2b_failed_rows :
+    (List.range 18).filter (fun i => !decide ((buildBioSlabLP Lbio baselineCaps stocks7).b i ≤
+      mulVec (buildBioSlabLP Lbio baselineCaps stocks7).A 7 (Vec.ofList caseD2b) i)) =
+      @@d2b_failed@@ := by
+  decide +kernel
+/-- Layer 2: `@@d2b_don@@` µg DON per person-day exceeds the 60 µg PMTDI. -/
+theorem caseD2b_don :
+    bLinSum (fun s => s.don.hi) (bioRationOf stocks7 (Vec.ofList caseD2b)) = @@d2b_don@@ := by
+  decide +kernel
+theorem caseD2a_rejected :
+    evaluateFrozenBioBenchmark (bioRationOf stocks7 (Vec.ofList caseD2a)) = .indeterminate := by
+  decide +kernel
+theorem caseD2b_rejected :
+    evaluateFrozenBioBenchmark (bioRationOf stocks7 (Vec.ofList caseD2b)) = .indeterminate := by
+  decide +kernel
+
+end RobustFormulation.Phase8Witnesses
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate ingredient COA intervals, solve the robust sausage LP, emit Lean witnesses."
@@ -3702,6 +4787,11 @@ def main() -> int:
                              "data/cpg_bar_ingredients.csv (Phase7Witnesses.lean).")
     parser.add_argument("--csv-cpg", type=Path, default=CPG_CSV,
                         help="Path to the Phase 7 CPG bar ingredient CSV.")
+    parser.add_argument("--emit-phase8", type=Path, default=None, metavar="PATH",
+                        help="Also emit the Phase 8 biosecurity ration witness module from "
+                             "data/biosecurity_ration_stocks.csv (Phase8Witnesses.lean).")
+    parser.add_argument("--csv-bio", type=Path, default=BIO_CSV,
+                        help="Path to the Phase 8 biosecurity depot stock CSV.")
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
@@ -3746,6 +4836,12 @@ def main() -> int:
                     "batch_cost", "worst_protein", "b1_fiber", "b2_fiber"):
             print(f"Phase 7 {key} {p7[key]} = {float(p7[key]):.6f}")
         print(f"Wrote {args.emit_phase7}")
+    if args.emit_phase8 is not None:
+        p8 = run_pipeline_phase8(args.csv_bio, args.emit_phase8)
+        for key in ("nominal_obj", "box_obj", "slab_obj", "saving", "tight_obj", "rescue_obj",
+                    "shock_cost", "mass_obj", "scale_obj", "sheet_cost", "worst_don"):
+            print(f"Phase 8 {key} {p8[key]} = {float(p8[key]):.6f}")
+        print(f"Wrote {args.emit_phase8}")
     return 0
 
 
