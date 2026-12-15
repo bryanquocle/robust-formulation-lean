@@ -20,4 +20,7 @@ import RobustFormulation.Phase6Regressions
 import RobustFormulation.CpgLabeling
 import RobustFormulation.Phase7Witnesses
 import RobustFormulation.Phase7Regressions
+import RobustFormulation.BiosecurityRation
+import RobustFormulation.Phase8Witnesses
+import RobustFormulation.Phase8Regressions
 import RobustFormulation.AxiomAudit

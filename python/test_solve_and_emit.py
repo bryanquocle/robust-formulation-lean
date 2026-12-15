@@ -1405,5 +1405,422 @@ class Phase7Gate3Pipeline(unittest.TestCase):
         self.assertNotIn("CUSTOM CSV", canon.read_text(encoding="utf-8"))
 
 
+# ---------------------------------------------------------------------------
+# Phase 8: biosecurity supply-shock ration (SPEC.md §11)
+# ---------------------------------------------------------------------------
+
+BIO_CSV = REPO / "data" / "biosecurity_ration_stocks.csv"
+WITNESS_FILES = ("Witnesses.lean", "Phase4Witnesses.lean", "Phase5Witnesses.lean",
+                 "Phase6Witnesses.lean", "Phase7Witnesses.lean", "Phase8Witnesses.lean")
+
+
+def write_bio_variant(edit) -> Path:
+    with BIO_CSV.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames
+        rows = list(reader)
+    rows = edit(rows)
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"bio_variant_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return tmp
+
+
+def write_bio_text(edit) -> Path:
+    text = BIO_CSV.read_text(encoding="utf-8")
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"bio_text_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(edit(text))
+    return tmp
+
+
+def slab_vertices(s):
+    """Every vertex of `SlabBox 5` (box ∩ sum band): at least four coordinates at a bound."""
+    import itertools
+    lo, hi, s_lo, s_hi = se.bio_slab(s)
+    out = []
+    for bits in itertools.product((0, 1), repeat=5):
+        v = [hi[i] if b else lo[i] for i, b in enumerate(bits)]
+        if s_lo <= sum(v, F(0)) <= s_hi:
+            out.append(v)
+    for i in range(5):
+        others = [j for j in range(5) if j != i]
+        for bits in itertools.product((0, 1), repeat=4):
+            v = [F(0)] * 5
+            for j, b in zip(others, bits):
+                v[j] = hi[j] if b else lo[j]
+            rest = sum(v, F(0))
+            for target in (s_lo, s_hi):
+                if lo[i] <= target - rest <= hi[i]:
+                    w = list(v)
+                    w[i] = target - rest
+                    out.append(w)
+    return out
+
+
+DEPOT = se.DEFAULT_BIO_DEPOT
+SHEET = list(se.BIO_DEPOT_SHEET)
+
+
+class Phase8Tests(unittest.TestCase):
+    """Biosecurity CSV contract, Day-1 Gate-3 guards and Lean-parity mirrors (no solver needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = se.load_bio_stocks(BIO_CSV)
+        cls.L = se.DEFAULT_BIO_LIMITS
+        cls.C = list(se.BASELINE_CAPS)
+
+    def test_bio_module_imports(self):
+        text = (REPO / "RobustFormulation" / "BiosecurityRation.lean").read_text(encoding="utf-8")
+        imports = [l for l in text.splitlines() if l.startswith("import ")]
+        self.assertEqual(imports, ["import RobustFormulation.SlabCore",
+                                   "import RobustFormulation.Checker"])
+        for banned in ("FSISLimits", "IngredientBox", "DairyLimits", "DairyStream", "CpgLimits",
+                       "CpgIngredient", "Witnesses", "Phase4Witnesses", "Phase5Witnesses",
+                       "Phase6Witnesses", "Phase7Witnesses"):
+            self.assertNotIn(banned, text)
+        for mod in ("BoxRobust", "RobustLP", "CoupledSimplex", "ResidualSlab", "OperationalMargins",
+                    "DairyStandardization", "CpgLabeling", "Regressions"):
+            self.assertNotIn(f"RobustFormulation.{mod}", text)
+        for name in ("BiosecurityRation.lean", "Phase8Witnesses.lean", "Phase8Regressions.lean"):
+            body = (REPO / "RobustFormulation" / name).read_text(encoding="utf-8")
+            for bad in ("sorry", "native_decide", "ofReduceBool", "admit"):
+                self.assertNotIn(bad, body, name)
+
+    def test_csv_loads_and_matches_frozen(self):
+        self.assertEqual([s.name for s in self.S],
+                         ["wheat_flour", "cornmeal", "dried_lentils", "fortified_veg_oil",
+                          "refined_sugar", "micronutrient_premix", "microbial_protein"])
+        self.assertEqual(tuple(s.role for s in self.S), se.CANONICAL_BIO_ROLES)
+        self.assertTrue(all(sum(s.nominal) + s.residual_nom == 1 for s in self.S))
+        self.assertTrue(all(se.bio_line_valid(self.L, s) for s in self.S))
+        self.assertEqual(tuple(self.S), se.FROZEN_BIO_STOCKS)
+
+    def test_csv_rejections(self):
+        cases = {"closure": set_field(0, "fat_nom", "0.019"),
+                 "min > nom": set_field(0, "protein_min", "0.130"),
+                 "> 1": set_field(6, "residual_max", "1.2"),
+                 "cost": set_field(0, "cost_per_kg", "-1"),
+                 "role": set_field(0, "role", "rice"),
+                 "duplicate": set_field(1, "commodity", "wheat_flour"),
+                 "number": set_field(0, "moisture_nom", "abc"),
+                 "trace order": set_field(0, "don_min", "200"),
+                 "trace sign": set_field(3, "vit_a_min", "-1"),
+                 "lysine containment": set_field(0, "lysine_max", "100.1"),
+                 "aflatoxin 21": set_field(1, "aflatoxin_max", "21"),
+                 "don 1001": set_field(0, "don_max", "1001")}
+        for name, edit in cases.items():
+            with self.assertRaises(ValueError, msg=name):
+                se.validate_bio_csv(write_bio_variant(lambda rows, e=edit: e(rows)))
+        se.validate_bio_csv(write_bio_variant(set_field(1, "aflatoxin_max", "20")))
+
+    def test_identifier_grammar_and_unicode(self):
+        for bad in ("wheat\\x5fflour", 'wheat"flour', " wheat_flour", "wheat_flour ", "wheat\nflour",
+                    "wheat\x01flour", "wheat\x7fflour", "", "​", "wheat​flour",
+                    "wheat\u0081flour", " ", " "):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.validate_bio_csv(write_bio_variant(set_field(0, "commodity", bad)))
+
+        def nfc(rows):
+            rows[0]["commodity"], rows[1]["commodity"] = "café", "café"
+            return rows
+        with self.assertRaises(ValueError):
+            se.validate_bio_csv(write_bio_variant(nfc))
+        se.validate_bio_csv(write_bio_variant(set_field(0, "commodity", "farine_é")))
+        self.assertIn(r'"wheat\"\\flour"', se.lean_bio(replace(self.S[0], name='wheat"\\flour')))
+
+    def test_strict_schema(self):
+        variants = {
+            "extra header": lambda t: t.replace(",notes\n", ",notes,extra\n", 1),
+            "surplus cell": lambda t: t.replace("Synthetic enriched wheat flour storage and Fusarium DON bounds",
+                                                "Synthetic wheat,surplus", 1),
+            "missing column": lambda t: t.replace("cost_per_kg,notes", "price,notes", 1),
+        }
+        for name, edit in variants.items():
+            with self.assertRaises(ValueError, msg=name):
+                se.validate_bio_csv(write_bio_text(edit))
+        se.validate_bio_csv(BIO_CSV)
+
+    def test_decimal_precision_invariance(self):
+        def tiny(rows):
+            rows[0]["fat_nom"] = "0.018000000000000000000000000000000001"
+            return rows
+
+        def balanced(rows):
+            rows[0]["fat_nom"] = "0.018000000000000000000000000000000001"
+            rows[0]["protein_nom"] = "0.119999999999999999999999999999999999"
+            return rows
+        bad, good = write_bio_variant(tiny), write_bio_variant(balanced)
+        for prec in (4, 28, 50):
+            with decimal.localcontext() as ctx:
+                ctx.prec = prec
+                with self.assertRaises(ValueError):
+                    se.validate_bio_csv(bad)
+                se.validate_bio_csv(good)
+
+    def test_no_live_dict_and_immutable(self):
+        for obj in (se.DEFAULT_BIO_LIMITS, se.DEFAULT_BIO_DEPOT, se.FROZEN_BIO_STOCKS[0]):
+            with self.assertRaises(TypeError):
+                vars(obj)
+            self.assertFalse(hasattr(obj, "__dict__"))
+        lim = replace(se.DEFAULT_BIO_LIMITS, max_ration_kg=F(14, 25))
+        self.assertEqual(lim.max_ration_kg, F(14, 25))
+        self.assertEqual(se.DEFAULT_BIO_LIMITS.max_ration_kg, F(13, 20))
+        self.assertEqual(replace(self.S[0]), se.FROZEN_BIO_STOCKS[0])
+        self.assertEqual(hash(se.DEFAULT_BIO_LIMITS), hash(replace(se.DEFAULT_BIO_LIMITS)))
+        for const in (se.BASELINE_CAPS, se.SHOCK_CAPS, se.RESCUE_CAPS, se.BIO_DEPOT_SHEET,
+                      se.DEFAULT_BIO_DEPOT.taus, se.FROZEN_BIO_STOCKS):
+            self.assertIsInstance(const, tuple)
+        with self.assertRaises(TypeError):
+            se.BIO_ROLES["rice"] = "rice"
+
+    def test_shape_guards(self):
+        L, S, w = self.L, self.S, self.S[0]
+        bad = [replace(w, comp=w.comp[:4]), replace(w, comp=w.comp + ((F(0), F(0)),)),
+               replace(w, comp=((F(1, 10), F(0)),) + w.comp[1:]),
+               replace(w, comp=((F(0),),) + w.comp[1:]),
+               replace(w, comp=((F(0), F(0), F(0)),) + w.comp[1:]), replace(w, comp=None),
+               replace(w, residual=(F(0),)), replace(w, residual=(F(0), F(1, 50), F(1, 40))),
+               replace(w, traces=w.traces[:3]), replace(w, traces=w.traces + ((F(0), F(0)),)),
+               replace(w, traces=((F(3), F(2)),) + w.traces[1:]), replace(w, role="rice")]
+        for s in bad:
+            self.assertFalse(se.bio_commodity_shape_valid(s))
+            self.assertFalse(se.bio_line_valid(L, s))
+            ss = [s] + S[1:]
+            self.assertEqual(se.evaluate_bio(L, self.C, ss, [F(0)] * 7), "invalid")
+            self.assertFalse(se.check_bio_depot_batch(L, self.C, ss, DEPOT, SHEET))
+            self.assertFalse(se.check_designated_bio_depot_batch(L, self.C, ss, DEPOT, SHEET))
+            self.assertFalse(se.check_frozen_bio_depot_sheet(ss, SHEET))
+            with self.assertRaises(ValueError):
+                se.build_bio_lp(L, self.C, ss)
+            with self.assertRaises(ValueError):
+                se.build_bio_scale_lp(L, self.C, ss, DEPOT)
+            with self.assertRaises(ValueError):
+                se.bio_depot_failures(L, self.C, ss, DEPOT, SHEET)
+        for s in bad[:2]:
+            with self.assertRaises(ValueError):
+                se.bio_slab(s)
+        for k in ((1,) * 4, (1,) * 6):
+            for fn in (se.b_slab_upper, se.b_slab_lower, se.b_box_upper, se.b_box_lower):
+                with self.assertRaises(ValueError):
+                    fn(k, w)
+        with self.assertRaises(ValueError):
+            se.nominal_bio(replace(w, nominal=w.nominal[:4]))
+        with self.assertRaises(ValueError):
+            se.nominal_bio(replace(w, nominal=(F(2),) + w.nominal[1:]))
+        with self.assertRaises(ValueError):
+            se.nominal_bio(replace(w, nominal=(F(1, 2),) * 5))
+        with self.assertRaises(ValueError):
+            se.nominal_bio(replace(w, trace_nom=(F(-1),) + w.trace_nom[1:]))
+        self.assertEqual(se.b_slab_upper(se.BIO_K["protein"], w), F(7, 50))
+
+    def test_layer1_quarantine(self):
+        L, S = self.L, self.S
+        corn = S[1]
+        bad = replace(corn, traces=(corn.traces[0], corn.traces[1], se.CASE_D1_AFLATOXIN,
+                                    corn.traces[3]))
+        self.assertFalse(se.bio_line_valid(L, bad))
+        d1 = list(se.CASE_D_BIO[0])
+        self.assertEqual(se.evaluate_bio(L, self.C, [S[0], bad] + S[2:], d1), "invalid")
+        afl = [s.traces[2][1] for s in S]
+        afl[1] = F(35)
+        self.assertEqual(se.dot(afl, d1) / sum(d1), F(5027, 276))
+        self.assertFalse(se.bio_line_valid(L, replace(S[0], traces=S[0].traces[:2] + ((F(0), F(21)), S[0].traces[3]))))
+        self.assertTrue(se.bio_line_valid(L, replace(S[0], traces=S[0].traces[:2] + ((F(0), F(20)), S[0].traces[3]))))
+        self.assertFalse(se.bio_line_valid(L, replace(S[0], traces=((F(2), F(101)),) + S[0].traces[1:])))
+        self.assertEqual(se.bio_failed_rows(L, self.C, S, se.CASE_D_BIO[1]), [2, 3, 5, 7, 8])
+        self.assertEqual(se.bio_failed_rows(L, self.C, S, se.CASE_D_BIO[2]), [8])
+        self.assertEqual(se.dot([s.traces[3][1] for s in S], se.CASE_D_BIO[2]), F(76))
+
+    def test_monte_carlo_slab_vertices(self):
+        """600 seeded exact checks: the closed-form `SlabBox 5` bound equals the vertex
+        maximum (and minimum), and random points of the slab stay inside the bounds."""
+        import random
+        rng = random.Random(8)
+        for it in range(600):
+            if it % 2 == 0:
+                s = self.S[rng.randrange(7)]
+            else:
+                lo = [F(rng.randint(0, 15), 100) for _ in range(5)]
+                hi = [v + F(rng.randint(0, 15), 100) for v in lo]
+                a_lo, a_hi = sum(lo, F(0)), min(sum(hi, F(0)), F(1))
+                if a_lo > a_hi:
+                    a_hi = a_lo
+                x, y = sorted(a_lo + (a_hi - a_lo) * F(rng.randint(0, 20), 20) for _ in range(2))
+                s = replace(self.S[0], comp=tuple(zip(lo, hi)), residual=(1 - y, 1 - x))
+            k = [F(rng.randint(-9000, 9000)) for _ in range(5)]
+            verts = slab_vertices(s)
+            self.assertTrue(verts, it)
+            vals = [se.dot(k, v) for v in verts]
+            self.assertEqual(max(vals), se.b_slab_upper(k, s), it)
+            self.assertEqual(min(vals), se.b_slab_lower(k, s), it)
+            self.assertLessEqual(se.b_slab_upper(k, s), se.b_box_upper(k, s), it)
+            u, v = rng.choice(verts), rng.choice(verts)
+            t = F(rng.randint(0, 100), 100)
+            p = [t * a + (1 - t) * b for a, b in zip(u, v)]
+            lo, hi, s_lo, s_hi = se.bio_slab(s)
+            self.assertTrue(all(l <= c <= h for l, c, h in zip(lo, p, hi)) and
+                            s_lo <= sum(p, F(0)) <= s_hi, it)
+            self.assertLessEqual(se.b_slab_lower(k, s), se.dot(k, p), it)
+            self.assertLessEqual(se.dot(k, p), se.b_slab_upper(k, s), it)
+
+    def test_depot_tiers(self):
+        L, S, C = self.L, self.S, self.C
+        self.assertTrue(se.check_bio_depot_batch(L, C, S, DEPOT, SHEET))
+        self.assertTrue(se.check_designated_bio_depot_batch(L, C, S, DEPOT, SHEET))
+        self.assertTrue(se.check_frozen_bio_depot_sheet(S, SHEET))
+        self.assertEqual(se.bio_depot_failures(L, C, S, DEPOT, SHEET), [])
+        sugar = SHEET[:4] + [F(1, 10)] + SHEET[5:]
+        premix = SHEET[:5] + [F(1, 100), F(0)]
+        for bad in (sugar, premix, SHEET[:6], SHEET + [F(0)]):
+            self.assertFalse(se.bio_depot_inputs_valid(L, C, S, DEPOT, bad))
+            self.assertFalse(se.check_frozen_bio_depot_sheet(S, bad))
+            with self.assertRaises(ValueError):
+                se.bio_depot_failures(L, C, S, DEPOT, bad)
+        swapped, sheet_sw = [S[1], S[0]] + S[2:], [SHEET[1], SHEET[0]] + SHEET[2:]
+        self.assertTrue(se.check_bio_depot_batch(L, C, swapped, DEPOT, sheet_sw))
+        self.assertFalse(se.check_designated_bio_depot_batch(L, C, swapped, DEPOT, sheet_sw))
+        off_grid = [F(5105, 100)] + SHEET[1:]
+        self.assertFalse(se.check_designated_bio_depot_batch(L, C, S, DEPOT, off_grid))
+        self.assertFalse(se.check_designated_bio_depot_batch(L, se.RESCUE_CAPS, S, DEPOT, SHEET))
+        self.assertFalse(se.check_designated_bio_depot_batch(
+            L, C, S, replace(DEPOT, batch_persons=F(999)), SHEET))
+        self.assertFalse(se.check_bio_depot_batch(L, C[:6], S, DEPOT, SHEET))
+        self.assertFalse(se.check_bio_depot_batch(L, C, S, replace(DEPOT, taus=DEPOT.taus[:6]), SHEET))
+        caller = list(SHEET)
+        se.check_bio_depot_batch(L, C, S, DEPOT, caller)
+        self.assertEqual(caller, SHEET)
+
+    def test_wheat_sensitivity(self):
+        don = [s.traces[3][1] for s in self.S]
+        corner = [m + 1000 * t for m, t in zip(SHEET, DEPOT.taus)]
+
+        def worst(d):
+            m = [corner[0] + d] + corner[1:]
+            return se.dot(don, m) / 1000
+        self.assertEqual(worst(F(0)), F(5999, 100))
+        self.assertLessEqual(worst(F(35, 1000)), 60)
+        self.assertGreater(worst(F(36, 1000)), 60)
+        self.assertEqual(worst(F(1, 28)), 60)
+
+    def test_compact_shock_ray(self):
+        lp = se.build_bio_lp(self.L, se.SHOCK_CAPS, self.S)
+        y = list(se.COMPACT_SHOCK_RAY)
+        self.assertEqual(len(y), len(lp.b))
+        self.assertEqual([sum(y[i] * lp.A[i][j] for i in range(18)) for j in range(7)], [0] * 7)
+        self.assertEqual(se.dot(y, lp.b), F(33, 100))
+
+    def test_scale_lp_closed_rows(self):
+        lp = se.build_bio_scale_lp(self.L, self.C, self.S, DEPOT)
+        base = se.build_bio_lp(self.L, self.C, self.S)
+        self.assertEqual(lp.b[15], 0)
+        self.assertEqual(lp.b[17], 0)
+        self.assertEqual(lp.b[11], base.b[11] + F(1, 1000))
+        with self.assertRaises(ValueError):
+            se.build_bio_scale_lp(self.L, self.C, self.S, replace(DEPOT, batch_persons=F(0)))
+        with self.assertRaises(ValueError):
+            se.build_bio_scale_lp(self.L, self.C, self.S, replace(DEPOT, taus=(F(-1),) + DEPOT.taus[1:]))
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase8Pipeline(unittest.TestCase):
+    """SPEC.md §11 exact targets, single-pass emission, byte identity across all six witness
+    files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P8_a.lean"
+        cls.out = se.run_pipeline_phase8(BIO_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_twelve_exact_targets(self):
+        o = self.out
+        self.assertEqual(o["nominal_obj"], F(150014473957, 444962700000))
+        self.assertEqual(o["box_obj"], F(145175334333, 310184628250))
+        self.assertEqual(o["box_por"], F(1474728563407594091, 11266986913029900000))
+        self.assertEqual(o["slab_obj"], F(282834276453, 631313576500))
+        self.assertEqual(o["slab_por"], F(62289058445027051779, 561821987092193100000))
+        self.assertEqual(o["saving"], F(15681258557671753509, 783295068143321744500))
+        self.assertEqual(o["box_failed_rows"], [2])
+        self.assertGreater(sum(o["tight_ray"]), 0)
+        self.assertEqual(o["tight_obj"], F(11344722786627, 24717026694370))
+        self.assertEqual((o["b_don"], o["b_vita"], o["b_lys"]),
+                         (F(202249, 2730), F(19621927366, 66744405), F(67897, 45500)))
+        self.assertEqual((o["slab_don"], o["slab_vita"], o["slab_lys"]),
+                         (F(60), F(500), F(436921381299, 157828394125)))
+        self.assertEqual(o["b_failed_rows"], [2, 3, 5, 6, 8, 9])
+        self.assertGreater(sum(o["shock_ray"]), 0)
+        self.assertEqual(o["rescue_obj"], F(40012614868347, 75707063600000))
+        self.assertEqual(o["shock_cost"], F(7695908883931935604491, 95589794175257930800000))
+        self.assertEqual(o["mass_obj"], F(887728901127, 1783815116000))
+        self.assertEqual(o["scale_obj"], F(11430027852967, 25252543060000))
+        self.assertTrue(o["exact_domain"])
+        self.assertEqual((o["scale_x"][4], o["scale_x"][6]), (0, 0))
+        self.assertEqual(o["sheet_cost"], F(90761, 200000))
+        self.assertEqual((o["worst_don"], o["worst_vita"], o["worst_kcal"]),
+                         (F(5999, 100), F(25509, 50), F(10500703, 5000)))
+        self.assertEqual(o["d1_verdict"], "invalid")
+        self.assertEqual(o["d1_avg"], F(5027, 276))
+        self.assertEqual(o["d2_failed_rows"], [[2, 3, 5, 7, 8], [8]])
+        self.assertEqual(o["d2b_don"], F(76))
+
+    def test_emitted_text(self):
+        for needle in ("def checkDesignatedBioPoR (rob nom : PrimalDualCert) : Bool :=",
+                       "checkBioSlabPoR Lbio baselineCaps stocks7 nomsBio rob nom",
+                       "theorem bio_designated_por_certified", "theorem bio_depot_sound",
+                       "`1/28` kg ≈ 35.714 g", "def checkFrozenBioDepotSheet",
+                       "def evaluateFrozenBioDepotSheet", "theorem cost_of_shock",
+                       "JECFA 2010 DON PMTDI 60 µg/day"):
+            self.assertIn(needle, self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit", "@@"):
+            self.assertNotIn(bad, self.text)
+
+    def test_regeneration_byte_identical_all_six(self):
+        jobs = (("Witnesses.lean", lambda o: se.run_pipeline(GOOD_CSV, o)),
+                ("Phase4Witnesses.lean", lambda o: se.run_pipeline_phase4(GOOD_CSV, o)),
+                ("Phase5Witnesses.lean", lambda o: se.run_pipeline_phase5(P5_CSV, o, v1_csv=GOOD_CSV)),
+                ("Phase6Witnesses.lean", lambda o: se.run_pipeline_phase6(DAIRY_CSV, o)),
+                ("Phase7Witnesses.lean", lambda o: se.run_pipeline_phase7(CPG_CSV, o)),
+                ("Phase8Witnesses.lean", lambda o: se.run_pipeline_phase8(BIO_CSV, o)))
+        self.assertEqual(tuple(n for n, _ in jobs), WITNESS_FILES)
+        for name, fn in jobs:
+            a, b = Path(_TMP.name) / f"p8g1_{name}", Path(_TMP.name) / f"p8g2_{name}"
+            fn(a)
+            fn(b)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+            self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
+
+    def test_single_pass_emission_and_provenance(self):
+        for name in ("lot_@@nominal_float@@", "lot_@@foo@@"):
+            csv_path = write_bio_variant(set_field(0, "commodity", name))
+            out = Path(_TMP.name) / f"p8sp_{write_variant.count}.lean"
+            se.run_pipeline_phase8(csv_path, out)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn(f'⟨"{name}", .cerealWheat', text)
+            self.assertIn("CUSTOM CSV, differs from FROZEN_BIO_STOCKS", text)
+            self.assertNotIn("from data/biosecurity_ration_stocks.csv.", text.splitlines()[0])
+        canon = Path(_TMP.name) / "p8sp_canon.lean"
+        se.run_pipeline_phase8(BIO_CSV, canon)
+        self.assertEqual(canon.read_bytes(),
+                         (REPO / "RobustFormulation" / "Phase8Witnesses.lean").read_bytes())
+        self.assertNotIn("CUSTOM CSV", canon.read_text(encoding="utf-8"))
+
+    def test_template_tokens_match(self):
+        import re
+        self.assertTrue(re.findall(r"@@([a-z0-9_]+)@@", se.LEAN_TEMPLATE_P8))
+        broken = se.LEAN_TEMPLATE_P8
+        try:
+            se.LEAN_TEMPLATE_P8 = broken + "\n-- @@unknown_token@@\n"
+            with self.assertRaises(ValueError):
+                se.run_pipeline_phase8(BIO_CSV, Path(_TMP.name) / "p8_broken.lean")
+        finally:
+            se.LEAN_TEMPLATE_P8 = broken
+
+
 if __name__ == "__main__":
     unittest.main()
