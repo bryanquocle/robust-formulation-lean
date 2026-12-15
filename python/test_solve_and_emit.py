@@ -153,6 +153,107 @@ class ExactLinearAlgebra(unittest.TestCase):
         self.assertFalse(se.check_primal_dual(lp, se.Certificate([Fraction(0), Fraction(1)], [Fraction(1)], Fraction(2))))
 
 
+
+def write_raw(rows: list[list[str]]) -> Path:
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"raw_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows(rows)
+    return tmp
+
+
+def good_raw() -> list[list[str]]:
+    with GOOD_CSV.open(encoding="utf-8", newline="") as handle:
+        return list(csv.reader(handle))
+
+
+class HeaderGuard(unittest.TestCase):
+    """P3-03: DictReader keeps the last of two equal column names; the header is checked first."""
+
+    def test_duplicate_header_prepended(self):
+        rows = good_raw()
+        idx = rows[0].index("fat_max")
+        shadow = [["0.32" if j else row[idx], *row] for j, row in enumerate(rows)]
+        with self.assertRaisesRegex(ValueError, "duplicate column"):
+            validate_csv(write_raw(shadow))
+
+    def test_duplicate_header_appended(self):
+        rows = good_raw()
+        idx = rows[0].index("fat_max")
+        shadow = [[*row, "0.32" if j else row[idx]] for j, row in enumerate(rows)]
+        with self.assertRaisesRegex(ValueError, "duplicate column"):
+            validate_csv(write_raw(shadow))
+
+    def test_blank_header_rejected(self):
+        rows = [[*row, ""] for row in good_raw()]
+        with self.assertRaisesRegex(ValueError, "blank column"):
+            validate_csv(write_raw(rows))
+
+    def test_missing_header_rejected(self):
+        rows = good_raw()
+        idx = rows[0].index("salt_max")
+        rows = [[v for k, v in enumerate(row) if k != idx] for row in rows]
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            validate_csv(write_raw(rows))
+
+    def test_valid_header_passes(self):
+        self.assertEqual(len(validate_csv(write_raw(good_raw()))), 6)
+
+
+class ExactCertificates(unittest.TestCase):
+    def test_duplicate_row_duals_canonicalized(self):
+        A = [[Fraction(1)], [Fraction(2)], [Fraction(1)]]
+        lp = se.LP(A, [Fraction(1), Fraction(0), Fraction(1)], [Fraction(1)])
+        y = se.canonical_duals(lp, [Fraction(0), Fraction(0), Fraction(1)])
+        self.assertEqual(y, [Fraction(1), Fraction(0), Fraction(0)])
+
+    def test_primitive_ray(self):
+        self.assertEqual(se.primitive([Fraction(1, 2), Fraction(0), Fraction(3, 4)]),
+                         [Fraction(2), Fraction(0), Fraction(3)])
+
+    def test_farkas_tight_contradiction(self):
+        # P3-08: x >= 1 and x <= 0.9999999999 -> exact ray [1, 1]
+        tiny = se.LP([[Fraction(1)], [Fraction(-1)]], [Fraction(1), -Fraction("0.9999999999")], [Fraction(1)])
+        ray = se.farkas_ray(tiny)
+        self.assertEqual(ray, [Fraction(1), Fraction(1)])
+        self.assertTrue(se.check_farkas_ineq(tiny, ray))
+
+    def test_farkas_near_boundary_feasible_control(self):
+        ok = se.LP([[Fraction(1)], [Fraction(-1)]], [Fraction(1), -Fraction("1.0000000001")], [Fraction(1)])
+        with self.assertRaisesRegex(ValueError, "failed to extract Farkas ray"):
+            se.farkas_ray(ok)
+
+    def test_invalid_certificates_rejected(self):
+        lp = se.LP([[Fraction(v) for v in r] for r in [[1, 1, -1], [1, -1, 1]]],
+                   [Fraction(1)] * 2, [Fraction(v) for v in [1, 0, 0]])
+        good = se.Certificate([Fraction(1), Fraction(0), Fraction(0)], [Fraction(1, 2)] * 2, Fraction(1))
+        self.assertTrue(se.check_primal_dual(lp, good))
+        self.assertFalse(se.check_primal_dual(lp, se.Certificate(good.x, [Fraction(1), Fraction(0)], Fraction(1))))
+
+    def test_case_c_widen_declared(self):
+        ings = se.load_ingredients(GOOD_CSV)
+        wide = se.widen(ings)
+        self.assertEqual(wide[0].protein, (Fraction(8, 100), ings[0].protein[1]))
+        self.assertEqual(wide[1].protein, (Fraction(5, 100), ings[1].protein[1]))
+        self.assertEqual(wide[2:], ings[2:])
+
+    def test_case_d_recipe(self):
+        self.assertEqual(se.CASE_D_RECIPE, (0, 0, Fraction(96, 125), Fraction(1, 5), Fraction(17, 1000), Fraction(3, 200)))
+        self.assertEqual(sum(se.CASE_D_RECIPE), 1)
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class SolverFixes(unittest.TestCase):
+    def test_degenerate_vertex_recovered(self):
+        # P3-07: optimum x = (1, 0, 0) needs a zero-valued column in the basis
+        lp = se.LP([[Fraction(v) for v in r] for r in [[1, 1, -1], [1, -1, 1]]],
+                   [Fraction(1)] * 2, [Fraction(v) for v in [1, 0, 0]])
+        cert = se.exact_vertex(lp, se.highs(lp))
+        self.assertTrue(se.check_primal_dual(lp, cert))
+        self.assertEqual(cert.obj, 1)
+        self.assertEqual(cert.y, [Fraction(1, 2), Fraction(1, 2)])
+
+
 @unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
 class Pipeline(unittest.TestCase):
     def test_pipeline_exact_certificates(self):
@@ -168,6 +269,19 @@ class Pipeline(unittest.TestCase):
             self.assertIn(name, text)
         self.assertNotIn("sorry", text)
         self.assertNotIn("native_decide", text)
+
+    def test_case_b_lot_mass_closed_and_isolated(self):
+        out = se.run_pipeline(GOOD_CSV, Path(_TMP.name) / "Witnesses_b.lean")
+        self.assertTrue(all(se.mass_closed(c) for c in out["adv_lot"]))
+        self.assertIn(out["yield_only_conjunct"], (6, 7))
+        self.assertIn(out["coa_only_conjunct"], (6, 7))
+        self.assertEqual(out["adv_y"], se.DEFAULT_LIMITS.y_lo)
+
+    def test_benchmark_numbers_unchanged(self):
+        out = se.run_pipeline(GOOD_CSV, Path(_TMP.name) / "Witnesses_n.lean")
+        self.assertEqual(out["robust_obj"], Fraction(75400032293, 20200000000))
+        self.assertEqual(out["nominal_obj"], Fraction(25014841, 8125000))
+        self.assertEqual(out["por"], Fraction(171720758689, 262600000000))
 
     def test_emitted_file_matches_committed(self):
         out_path = Path(_TMP.name) / "Witnesses_check.lean"

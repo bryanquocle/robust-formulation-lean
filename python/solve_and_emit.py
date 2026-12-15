@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
+import math
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -52,11 +54,40 @@ def parse_decimal(raw: str | None) -> Decimal:
     return value
 
 
+REQUIRED_HEADERS = (
+    ["ingredient", "role", "protein_group"]
+    + [f"{f}_{k}" for f in COMPONENTIAL_FIELDS for k in ("nom", "min", "max")]
+    + ["cost_per_kg"]
+)
+
+
+def check_header(header: list[str] | None, csv_path: Path) -> None:
+    """P3-03: reject a missing, blank, duplicated or incomplete header row before DictReader
+    (DictReader silently keeps the last of two equal column names)."""
+    if not header:
+        raise ValueError(f"CSV has no header row: {csv_path}")
+    names = [h.strip() for h in header]
+    blanks = [i for i, h in enumerate(names) if not h]
+    if blanks:
+        raise ValueError(f"CSV header has blank column name(s) at position(s) {blanks}: {csv_path}")
+    dups = sorted({h for h in names if names.count(h) > 1})
+    if dups:
+        raise ValueError(f"CSV header has duplicate column(s) {dups}: {csv_path}")
+    missing = [h for h in REQUIRED_HEADERS if h not in names]
+    if missing:
+        raise ValueError(f"CSV header is missing required column(s) {missing}: {csv_path}")
+    if names != header:
+        raise ValueError(f"CSV header names carry surrounding whitespace: {csv_path}")
+
+
 def validate_csv(csv_path: Path) -> list[dict[str, str]]:
     if not csv_path.exists():
         raise FileNotFoundError(f"Ingredient CSV not found: {csv_path}")
 
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        header = next(csv.reader(handle), None)
+        check_header(header, csv_path)
+        handle.seek(0)
         reader = csv.DictReader(handle)
         rows = list(reader)
 
@@ -376,67 +407,148 @@ def highs(lp: LP):
     return linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=[(0, None)] * len(c), method="highs")
 
 
+def canonical_duals(lp: LP, y: list[Fraction]) -> list[Fraction]:
+    """Move dual weight on identical rows `(A[i], b[i])` onto the lowest index, so the emitted
+    dual does not depend on which duplicate the solver happened to pick."""
+    y = list(y)
+    for i in range(len(y)):
+        if y[i] != 0:
+            r = next(k for k in range(i + 1) if lp.A[k] == lp.A[i] and lp.b[k] == lp.b[i])
+            if r != i:
+                y[r] += y[i]
+                y[i] = Fraction(0)
+    return y
+
+
+def _pick_rows(A, ordered_rows: list[int], cols: list[int]) -> list[int] | None:
+    chosen: list[int] = []
+    for i in ordered_rows:
+        if len(chosen) == len(cols):
+            break
+        cand = chosen + [i]
+        if rank([[A[r][j] for j in cols] for r in cand]) == len(cand):
+            chosen = cand
+    return chosen if len(chosen) == len(cols) else None
+
+
+def _cert_from_basis(lp: LP, rows: list[int], cols: list[int]) -> Certificate:
+    n, m = len(lp.c), len(lp.b)
+    x = [Fraction(0)] * n
+    y = [Fraction(0)] * m
+    if cols:
+        xb = solve_square([[lp.A[r][j] for j in cols] for r in rows], [lp.b[r] for r in rows])
+        yr = solve_square([[lp.A[r][j] for r in rows] for j in cols], [lp.c[j] for j in cols])
+        for j, v in zip(cols, xb):
+            x[j] = v
+        for r, v in zip(rows, yr):
+            y[r] = v
+    y = canonical_duals(lp, y)
+    return Certificate(x, y, dot(lp.c, x))
+
+
 def exact_vertex(lp: LP, res, tol: float = 1e-7) -> Certificate:
-    """Rebuild the exact optimal vertex and dual from HiGHS's active basis, then verify."""
+    """Rebuild an exact optimal vertex and dual from HiGHS's solution, then verify exactly.
+
+    Basis columns are the positive x_j plus, when the vertex is primal degenerate (P3-07),
+    zero-valued columns whose reduced cost is ~0. Rows are active constraints, preferring
+    large duals, then the lowest index. Only a certificate passing `check_primal_dual` is
+    returned; floats never reach the output."""
     n, m = len(lp.c), len(lp.b)
     xf = list(res.x)
-    duals = [-float(v) for v in res.ineqlin.marginals]  # y = -marginals >= 0
-    basic = [j for j in range(n) if xf[j] > tol]
+    duals = [max(0.0, -float(v)) for v in res.ineqlin.marginals]  # y = -marginals >= 0
     slack = [sum(float(lp.A[i][j]) * xf[j] for j in range(n)) - float(lp.b[i]) for i in range(m)]
-    active = sorted((i for i in range(m) if abs(slack[i]) <= tol), key=lambda i: -duals[i])
-    chosen: list[int] = []
-    for i in active:
-        cand = chosen + [i]
-        if rank([[lp.A[r][j] for j in basic] for r in cand]) == len(cand):
-            chosen = cand
-        if len(chosen) == len(basic):
+    rc = [float(lp.c[j]) - sum(duals[i] * float(lp.A[i][j]) for i in range(m)) for j in range(n)]
+    positive = [j for j in range(n) if xf[j] > tol]
+    zero_tight = sorted((j for j in range(n) if xf[j] <= tol and abs(rc[j]) <= tol),
+                        key=lambda j: (abs(rc[j]), j))
+    active = sorted((i for i in range(m) if abs(slack[i]) <= tol), key=lambda i: (-duals[i], i))
+    for extra in range(len(zero_tight) + 1):
+        for combo in itertools.combinations(zero_tight, extra):
+            cols = positive + list(combo)
+            rows = _pick_rows(lp.A, active, cols)
+            if rows is None:
+                continue
+            try:
+                cert = _cert_from_basis(lp, rows, cols)
+            except ValueError:
+                continue
+            if check_primal_dual(lp, cert):
+                return cert
+    raise ValueError("exact certificate reconstruction failed verification")
+
+
+def exact_simplex_max(T: list[list[Fraction]], rhs: list[Fraction], obj: list[Fraction],
+                      basis: list[int]) -> list[Fraction]:
+    """Exact tableau simplex (Bland's rule) for max obj.z s.t. T z = rhs, z >= 0, starting from
+    a feasible basis whose columns are unit vectors. Returns the optimal vertex."""
+    T = [list(map(Fraction, row)) for row in T]
+    rhs = list(map(Fraction, rhs))
+    nv = len(obj)
+    basis = list(basis)
+    while True:
+        red = [obj[j] - sum((obj[basis[i]] * T[i][j] for i in range(len(T))), Fraction(0))
+               for j in range(nv)]
+        enter = next((j for j in range(nv) if red[j] > 0), None)
+        if enter is None:
             break
-    if len(chosen) != len(basic):
-        raise ValueError(f"degenerate basis: {len(chosen)} independent active rows for {len(basic)} basics")
-    xb = solve_square([[lp.A[r][j] for j in basic] for r in chosen], [lp.b[r] for r in chosen])
-    x = [Fraction(0)] * n
-    for j, v in zip(basic, xb):
-        x[j] = v
-    # dual: (A_RB)^T y_R = c_B, y zero elsewhere
-    yr = solve_square([[lp.A[r][j] for r in chosen] for j in basic], [lp.c[j] for j in basic])
-    y = [Fraction(0)] * m
-    for r, v in zip(chosen, yr):
-        y[r] = v
-    cert = Certificate(x, y, dot(lp.c, x))
-    if not check_primal_dual(lp, cert):
-        raise ValueError("exact certificate reconstruction failed verification")
-    return cert
+        best = None
+        for i in range(len(T)):
+            if T[i][enter] > 0:
+                ratio = rhs[i] / T[i][enter]
+                if best is None or ratio < best[0] or (ratio == best[0] and basis[i] < basis[best[1]]):
+                    best = (ratio, i)
+        if best is None:
+            raise ValueError("unbounded auxiliary LP")
+        r = best[1]
+        pv = T[r][enter]
+        T[r] = [v / pv for v in T[r]]
+        rhs[r] = rhs[r] / pv
+        for i in range(len(T)):
+            if i != r and T[i][enter] != 0:
+                fac = T[i][enter]
+                T[i] = [a - fac * b for a, b in zip(T[i], T[r])]
+                rhs[i] -= fac * rhs[r]
+        basis[r] = enter
+    z = [Fraction(0)] * nv
+    for i, j in enumerate(basis):
+        z[j] = rhs[i]
+    return z
 
 
-def farkas_ray(lp: LP, tol: float = 1e-9) -> list[Fraction]:
+def primitive(y: list[Fraction]) -> list[Fraction]:
+    """Scale a nonzero rational vector to its primitive integer multiple (positive scale)."""
+    den = 1
+    for v in y:
+        den = den * v.denominator // math.gcd(den, v.denominator)
+    ints = [int(v * den) for v in y]
+    g = 0
+    for v in ints:
+        g = math.gcd(g, abs(v))
+    return [Fraction(v // g) for v in ints] if g else list(y)
+
+
+def farkas_ray(lp: LP) -> list[Fraction]:
     """Exact inequality-form Farkas ray: y >= 0, y^T A <= 0, y^T b > 0 (Lean `checkFarkasIneq`).
 
-    Found as a vertex of  max b.y  s.t.  A^T y <= 0,  1.y <= 1,  y >= 0,  rebuilt exactly."""
+    Solves  max b.y  s.t.  A^T y + t = 0,  1.y + u = 1,  y, t, u >= 0  with an exact simplex
+    (no float tolerances, P3-08), then scales the ray to a primitive integer vector."""
     n, m = len(lp.c), len(lp.b)
-    # in "min c.z s.t. G z >= h" form over z = y
-    G = [[-lp.A[i][j] for i in range(m)] for j in range(n)] + [[Fraction(-1)] * m]
-    h = [Fraction(0)] * n + [Fraction(-1)]
-    aux = LP(G, h, [-v for v in lp.b])
-    res = highs(aux)
-    if res.status != 0 or res.fun > -tol:
-        raise ValueError("no Farkas ray: the robust LP looks feasible")
-    yf = list(res.x)
-    basic = [i for i in range(m) if yf[i] > tol]
-    slack = [sum(float(G[k][i]) * yf[i] for i in range(m)) - float(h[k]) for k in range(len(G))]
-    active = [k for k in range(len(G)) if abs(slack[k]) <= 1e-7]
-    chosen: list[int] = []
-    for k in active:
-        cand = chosen + [k]
-        if rank([[G[r][i] for i in basic] for r in cand]) == len(cand):
-            chosen = cand
-        if len(chosen) == len(basic):
-            break
-    yb = solve_square([[G[r][i] for i in basic] for r in chosen], [h[r] for r in chosen])
-    y = [Fraction(0)] * m
-    for i, v in zip(basic, yb):
-        y[i] = v
+    nv = m + n + 1
+    T = []
+    for k in range(n):
+        row = [lp.A[i][k] for i in range(m)] + [Fraction(0)] * (n + 1)
+        row[m + k] = Fraction(1)
+        T.append(row)
+    T.append([Fraction(1)] * m + [Fraction(0)] * n + [Fraction(1)])
+    rhs = [Fraction(0)] * n + [Fraction(1)]
+    obj = list(lp.b) + [Fraction(0)] * (n + 1)
+    z = exact_simplex_max(T, rhs, obj, list(range(m, nv)))
+    y = z[:m]
+    if dot(lp.b, y) <= 0:
+        raise ValueError("failed to extract Farkas ray (LP may be feasible or near-degenerate)")
+    y = primitive(y)
     if not check_farkas_ineq(lp, y):
-        raise ValueError("exact Farkas ray failed verification")
+        raise ValueError("failed to extract Farkas ray (LP may be feasible or near-degenerate)")
     return y
 
 
@@ -476,23 +588,44 @@ def compliance_conjuncts(lim: Limits, ings, x, comps, Y: Fraction) -> list[bool]
     ]
 
 
+def mass_closed(c) -> bool:
+    return c[0] + c[1] + c[2] + c[3] <= 1
+
+
 def adversarial_lot(lim: Limits, ings, x):
-    """Search box corners for a lot + yield that breaks 319.180(a) fat (conjunct 6) or
-    fat + added water (conjunct 7, 318.22(b))."""
+    """Search COA box corners (moisture lowered only as needed for mass closure,
+    f + w + p + s <= 1 per ingredient, P3-06) at both yield ends for a lot breaking 319.180(a)
+    fat (conjunct 6) or fat + added water (conjunct 7, 318.22(b))."""
     corners = []
     for p_g2 in (0, 1):  # group-2 protein at lo / hi
         comps = []
         for i in ings:
+            f = i.fat[1]
             p = i.protein[1] if (i.group == "group2" and p_g2) else i.protein[0]
-            comps.append((i.fat[1], i.moisture[1], p, i.salt[0]))
-        corners.append(comps)
+            s_ = i.salt[0]
+            w = min(i.moisture[1], 1 - f - p - s_)
+            if w < i.moisture[0]:
+                comps = None
+                break
+            comps.append((f, w, p, s_))
+        if comps is not None:
+            corners.append(comps)
     for target in (6, 7):
         for comps in corners:
             for Y in (lim.y_lo, lim.y_hi):
                 conj = compliance_conjuncts(lim, ings, x, comps, Y)
                 if not conj[target]:
+                    assert all(mass_closed(c) for c in comps)
                     return comps, Y, target
-    raise ValueError("no adversarial corner violates fat or fat + added water")
+    raise ValueError("no mass-closed adversarial corner violates fat or fat + added water")
+
+
+def first_failure(conj: list[bool]) -> int:
+    """Prefer the 319.180(a) fat (6) and fat + added water (7) conjuncts."""
+    for k in (6, 7):
+        if not conj[k]:
+            return k
+    raise ValueError("isolated case does not fail fat or fat + added water")
 
 
 # ---------------------------------------------------------------------------
@@ -525,16 +658,19 @@ def lean_cert(c: Certificate) -> str:
     return f"⟨{qlist(c.x)}, {qlist(c.y)}, {q(c.obj)}, {q(c.obj)}, 0⟩"
 
 
+#: Case C declared input: meat protein COA lower bounds (independent box, P3-02/P3-04).
+CASE_C_PROTEIN_MIN = {"beef_80_20": Fraction(8, 100), "pork_50_50": Fraction(5, 100)}
+
+#: Case D declared recipe: beef, pork, water, SPI, salt, seasoning (meatless slurry, P3-04).
+CASE_D_RECIPE = (Fraction(0), Fraction(0), Fraction(768, 1000), Fraction(20, 100),
+                 Fraction(17, 1000), Fraction(15, 1000))
+
+
 def widen(ings: list[Ingredient]) -> list[Ingredient]:
-    """Case C: protein COA lower bounds widened on both meats (supplier variance)."""
-    out = []
-    for i in ings:
-        if i.name == "beef_80_20":
-            i = replace(i, protein=(Fraction(8, 100), i.protein[1]))
-        elif i.name == "pork_50_50":
-            i = replace(i, protein=(Fraction(5, 100), i.protein[1]))
-        out.append(i)
-    return out
+    """Case C: protein COA lower bounds replaced by CASE_C_PROTEIN_MIN (mirrors Lean
+    `widenProteinMin`)."""
+    return [replace(i, protein=(CASE_C_PROTEIN_MIN[i.name], i.protein[1]))
+            if i.name in CASE_C_PROTEIN_MIN else i for i in ings]
 
 
 def run_pipeline(csv_path: Path, emit: Path) -> dict:
@@ -562,6 +698,9 @@ def run_pipeline(csv_path: Path, emit: Path) -> dict:
     if nominal_feasible_robust:
         raise ValueError("Case B needs the nominal optimum to fail the robust LP")
     lot, y_adv, conj = adversarial_lot(lim, ings, nominal.x)
+    noms = [i.nominal for i in ings]
+    yield_only = first_failure(compliance_conjuncts(lim, ings, nominal.x, noms, y_adv))
+    coa_only = first_failure(compliance_conjuncts(lim, ings, nominal.x, lot, y_nom))
 
     # Case C: widened COA variance -> exact Farkas ray on the canonical LP
     wide = widen(ings)
@@ -583,37 +722,45 @@ def run_pipeline(csv_path: Path, emit: Path) -> dict:
     if check_primal_dual(robust_lp, tampered):
         raise ValueError("tampered certificate unexpectedly checks on the canonical LP")
 
-    caseD = [Fraction(0), Fraction(0), Fraction(768, 1000), Fraction(20, 100), Fraction(17, 1000),
-             Fraction(15, 1000)]
+    caseD = list(CASE_D_RECIPE)
     names = [i.name for i in ings]
     if names != ["beef_80_20", "pork_50_50", "water_ice", "soy_protein_isolate", "salt", "seasoning_cure"]:
         raise ValueError(f"unexpected CSV ingredient order: {names}")
 
-    conj_path = ".2" * conj + ".1"
-    conj_label = {6: "finished fat <= 30% (9 CFR 319.180(a))",
-                  7: "fat + added water <= 40% (9 CFR 319.180(a), 318.22(b))"}[conj]
+    labels = {6: "finished fat <= 30% (9 CFR 319.180(a))",
+              7: "fat + added water <= 40% (9 CFR 319.180(a), 318.22(b))"}
+
+    def path(k: int) -> str:
+        return ".2" * k + ".1"
     text = LEAN_TEMPLATE.format(
         ings=",\n  ".join(lean_ing(i) for i in ings),
         noms=", ".join(lean_comp(i.nominal) for i in ings),
         ynom=q(y_nom), robust=lean_cert(robust), nominal=lean_cert(nominal), por=q(por),
         por_float=f"{float(por):.6f}", robust_float=f"{float(robust.obj):.6f}",
         nominal_float=f"{float(nominal.obj):.6f}",
-        lot=", ".join(lean_comp(c) for c in lot), yadv=q(y_adv), conj_path=conj_path,
-        conj_label=conj_label,
+        lot=", ".join(lean_comp(c) for c in lot), yadv=q(y_adv), conj_path=path(conj),
+        conj_label=labels[conj], yo_path=path(yield_only), yo_label=labels[yield_only],
+        co_path=path(coa_only), co_label=labels[coa_only],
         wide=",\n  ".join(lean_ing(i) for i in wide), ray=qlist(ray),
-        caseD=qlist(caseD), t_row=t_row, t_col=pork, t_val=q(t_val), tampered=lean_cert(tampered),
+        beef_pmin=q(CASE_C_PROTEIN_MIN["beef_80_20"]), pork_pmin=q(CASE_C_PROTEIN_MIN["pork_50_50"]),
+        caseD=qlist(caseD), caseD_recipe=qlist(CASE_D_RECIPE), t_row=t_row, t_col=pork, t_val=q(t_val), tampered=lean_cert(tampered),
         m=ROBUST_M, n=n,
     )
     with emit.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
     return {"robust_obj": robust.obj, "nominal_obj": nominal.obj, "por": por,
-            "violated_conjunct": conj, "robust_x": robust.x, "nominal_x": nominal.x,
+            "violated_conjunct": conj, "yield_only_conjunct": yield_only,
+            "coa_only_conjunct": coa_only, "adv_lot": lot, "adv_y": y_adv, "robust_x": robust.x, "nominal_x": nominal.x,
             "ray": ray, "tampered_x": tampered.x}
 
 
 LEAN_TEMPLATE = '''-- GENERATED by python/solve_and_emit.py from data/sausage_ingredients.csv. Do not edit by hand.
--- HiGHS picks the basis; every number below is an exact rational rebuilt from that basis,
--- checked in Python, and re-checked here by the Lean kernel (`decide +kernel`).
+-- Scope: results hold for the mathematical model in SPEC.md (independent COA boxes, moisture-only
+-- cook shrink, the listed limits) and exclude the SPEC.md §5 items (cure/phosphate limits, the
+-- 318.22(b) laboratory determination, labeling, lethality). HiGHS only chooses a basis; the exact
+-- rational certificates below are rebuilt from it in Python and every claim is re-checked by the
+-- Lean kernel (`decide +kernel`). Lots are inside their COA boxes (`checkRealizes`).
+-- Units: costs are USD per kg of RAW batch (before cook shrink).
 import RobustFormulation.RobustLP
 
 namespace RobustFormulation.Witnesses
@@ -631,11 +778,14 @@ def ings : List IngredientBox := [
 def noms : List Comp := [{noms}]
 def yNom : Rat := {ynom}
 
-/-! ## Case A: robust optimum, nominal optimum, exact Price of Robustness (epsilon = 0) -/
+/-! ## Case A: robust optimum, nominal optimum, exact Price of Robustness (epsilon = 0)
 
-/-- Robust optimum: ${robust_float}/kg. -/
+Robust = joint COA-box AND cook-yield [0.88, 0.92] uncertainty. Nominal = CSV `_nom`
+compositions at a single nominal yield Y = 0.90. Both in USD/kg raw batch. -/
+
+/-- Robust optimum: ${robust_float}/kg raw batch (COA box × yield interval). -/
 def robustCert : PrimalDualCert := {robust}
-/-- Nominal optimum: ${nominal_float}/kg. -/
+/-- Nominal optimum: ${nominal_float}/kg raw batch (nominal COA, Y = 0.90). -/
 def nominalCert : PrimalDualCert := {nominal}
 
 theorem caseA_robust_optimal : checkRobustOptimal L ings robustCert = true := by decide +kernel
@@ -658,8 +808,15 @@ theorem caseA_robust_min_cost :
       lpCost ings (Vec.ofList robustCert.primal) ≤ lpCost ings x' + 0 :=
   (checkRobustOptimal_sound caseA_robust_optimal).2.2
 
-/-- **Price of Robustness** = robust optimum - nominal optimum = ${por_float}/kg (exact). -/
+/-- **Price of Robustness** = robust optimum - nominal optimum = ${por_float}/kg raw batch
+    (exact; joint COA + yield uncertainty vs. nominal COA at Y = 0.90). -/
 theorem caseA_price_of_robustness : robustCert.primalObj - nominalCert.primalObj = {por} := by
+  decide +kernel
+
+/-- P3-01: the premium is certified, nominal compositions in their COA boxes, Y = 0.90 inside
+    the yield interval, both certificates epsilon = 0, optimal and valid. -/
+theorem caseA_price_of_robustness_certified :
+    checkPriceOfRobustness L ings noms yNom robustCert nominalCert = true := by
   decide +kernel
 
 theorem caseA_epsilon_zero : robustCert.epsilon = 0 ∧ nominalCert.epsilon = 0 := ⟨rfl, rfl⟩
@@ -685,19 +842,54 @@ theorem caseB_lot_in_box : Realizes nominalBlend advLot :=
   checkRealizes_sound _ _ (by decide +kernel)
 theorem caseB_yield_in_range : inInterval advY L.cookYield := by unfold inInterval; decide +kernel
 
-/-- The lot breaks {conj_label}. -/
+/-- P3-06: every lot composition is mass-closed, fat + moisture + protein + salt ≤ 1. -/
+theorem caseB_lot_mass_closed :
+    advLot.all (fun c => decide (c.fat + c.moisture + c.protein + c.salt ≤ 1)) = true := by
+  decide +kernel
+
+/-- The lot breaks {conj_label} (joint COA + yield). -/
 theorem caseB_not_compliant : ¬ Compliant L nominalBlend advLot advY := by
   intro h
   simp only [Compliant] at h
   exact absurd h{conj_path} (by decide +kernel)
 
-/-! ## Case C: widened COA variance, verified Farkas ray on the canonical LP -/
+/-- P3-06 yield only: nominal compositions (in the boxes) at Y = advY break {yo_label}. -/
+theorem caseB_yield_only_fails :
+    Realizes nominalBlend noms ∧ ¬ Compliant L nominalBlend noms advY := by
+  refine ⟨checkRealizes_sound _ _ (by decide +kernel), fun h => ?_⟩
+  simp only [Compliant] at h
+  exact absurd h{yo_path} (by decide +kernel)
 
-/-- Meat protein lower bounds widened (beef 0.08, pork 0.05). -/
+/-- P3-06 COA only: the lot at the nominal yield Y = 0.90 breaks {co_label}. -/
+theorem caseB_coa_only_fails :
+    inInterval yNom L.cookYield ∧ ¬ Compliant L nominalBlend advLot yNom := by
+  refine ⟨by unfold inInterval; decide +kernel, fun h => ?_⟩
+  simp only [Compliant] at h
+  exact absurd h{co_path} (by decide +kernel)
+
+/-! ## Case C: widened COA variance, verified Farkas ray on the canonical LP
+
+Scope (P3-02): the infeasibility holds only for this declared independent COA box. It does not
+claim any real lot of beef at 8% protein exists; the box ignores composition coupling. -/
+
+def caseCBeefProteinMin : Rat := {beef_pmin}
+def caseCPorkProteinMin : Rat := {pork_pmin}
+
+/-- Case C input built from `ings`: only the two meat protein lower bounds change. -/
+def widenProteinMin (xs : List IngredientBox) : List IngredientBox :=
+  xs.map fun i =>
+    if i.name = "beef_80_20" then {{ i with protein := ⟨caseCBeefProteinMin, i.protein.hi⟩ }}
+    else if i.name = "pork_50_50" then {{ i with protein := ⟨caseCPorkProteinMin, i.protein.hi⟩ }}
+    else i
+
+/-- Meat protein lower bounds widened (beef {beef_pmin}, pork {pork_pmin}). -/
 def widened : List IngredientBox := [
   {wide}]
 
 def caseCRay : FarkasCert := ⟨{ray}⟩
+
+/-- P3-04: the widened box is exactly `ings` with the declared protein minima. -/
+theorem caseC_widened_spec : widened = widenProteinMin ings := by decide +kernel
 
 theorem caseC_ray_checks :
     checkFarkasIneq (buildRobustLP L widened).m (buildRobustLP L widened).n
@@ -717,6 +909,11 @@ theorem caseC_no_checkRobust_blend : ∀ x : Vec, checkRobust L (blendOf widened
 
 def caseDWeights : List Rat := {caseD}
 def caseD : Blend := blendOf ings (Vec.ofList caseDWeights)
+
+/-- P3-04: Case D is exactly the meatless slurry 0% beef, 0% pork, 76.8% water, 20% SPI,
+    1.7% salt, 1.5% seasoning. -/
+theorem caseD_identity : caseDWeights = {caseD_recipe} := by decide +kernel
+theorem caseD_meatless : roleSum .skeletalMeat caseD = 0 := by decide +kernel
 
 theorem caseD_valid_input : checkValid L caseD = true := by decide +kernel
 theorem caseD_rejected : evaluate L caseD = .indeterminate := by decide +kernel
