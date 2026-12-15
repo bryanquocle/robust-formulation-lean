@@ -1,22 +1,18 @@
 # State
 
-- **Phase**: Phases 1–5 Closed (`7c23dd5`); Phase 6 (FDA Dairy `21 CFR 131.110`) Implemented — Awaiting Gemini Closeout Audit
-- **Branch / Base**: `main` (local, unpushed); Phase 6 commits `ebd6128`, `937864d`, `9be7c56` + STATE/DECISIONS
+- **Phase**: Phase 6 Gate 3 Adjudicated (`1c653d1`) — Open Pending Claude Remediation
+- **Branch / Base**: `main` (local, unpushed); Phase 6 impl `c138292`; Gate 3 audit `1c653d1`
 - **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (SciPy `1.7.1`)
-- **Latest Verification (Phase 6)**:
-  - `lake build` (`44 jobs`, `0` warnings), `AxiomAudit.lean` (`443` theorems, standard axioms only)
-  - `test_solve_and_emit.py` `80/80 OK`, `0` skips on SciPy `1.7.1`, `1.8.0`, `1.17.1`; byte-identical regeneration of all four witness files
-  - `audits/phase-5/Phase5Attack.lean` exit `0`; frozen diffs (core, Phase 1–5, SPEC, data, audits) empty
-  - All 12 v1/P4/P5 sausage benchmarks preserved
-- **Verified Phase 6 Dairy Benchmarks (`data/dairy_streams.csv`, USD/kg, `ε = 0`)**:
-  - Nominal: `115159/254450` (`$0.452580`) | Independent Box: `36637127/75256000` (`$0.486833`)
-  - Equality Slab (`SlabBox 3`): `7153/15300` (`$0.467516`; PoR `1162963/77861700`; Box savings `222418751/11514168000`, `56.39%`)
-  - Metering continuous (`10,000 kg` `±10/2 kg`): `2749464859/5868500000` (`$0.468512`)
-  - `1 kg`-grid silo batch `[9387, 582, 5, 26, 0]` kg: `58567/125000` (`$0.468536`)
-  - Tight-TS `12.80%` separation (box infeasible vs slab `.verified`); Case B fat `1847203/61068000`; Case C Farkas; Case D rows `[2, 3, 4]`
-- **Known Deviation**: Scale LP shifts added-water row 2 (handoff left it unshifted; unsound if an added-water stream has `τ > 0`); zero shift for `streams5`, all targets identical. See DECISIONS.
-- **Next 3 Actions**:
-  1. Gemini closeout audit of Phase 6 (`ebd6128..HEAD`).
-  2. Disposition of any Phase 6 findings.
-  3. Decide Phase 7 scope (or push to GitHub on Bryan's OK).
-- **Active Blockers**: None.
+- **Latest Verification (`1c653d1`)**:
+  - `lake build` (`44 jobs`), `AxiomAudit.lean` (`443` theorems, standard axioms only), `Phase6Attack.lean` (`exit 0`), `test_solve_and_emit.py` (`80/80 OK`, `0` skips)
+  - `Phase6-Handoff.md` replay (`7/7` replays + `500/500` empirical vertex checks); Lean soundness and all 20 benchmark rationals intact
+- **Active Blockers**:
+  - **`P6-01` (High):** `evaluateDesignatedDairyBatch` lacks default-limit, canonical-role, trimmed-name, and `m[4]=0` binding; missing frozen silo wrapper.
+  - **`P6-02a` (High):** Python `dairy_line_valid` accepts unknown role strings (`"addedWater"`).
+  - **`P6-03` / `P6-G01` (High):** Mutable Phase 6 module constants (`DEFAULT_DAIRY_TAUS`, `SILO_SHEET`, `CASE_D_DAIRY`, `DAIRY_K`, `DAIRY_ROLES`).
+  - **`P6-04` / `P6-G02` (Med–High):** `validate_dairy_csv` sums in `Decimal` instead of exact `Fraction`.
+- **Verified Benchmarks Preserved**: Nominal `115159/254450`, Box `36637127/75256000`, Slab `7153/15300`, Scale `2749464859/5868500000`, Silo `58567/125000`, Case B nominal fat `1847203/61068000` (slab `13/400`).
+- **Next 3 Actions for Claude (per `audits/phase-6/Phase6-Claude-Remediation.md`)**:
+  1. Execute Track A (`P6-01`, `P6-02a`, immutable `P6-03`/`P6-G01`, exact `Fraction` `P6-04`/`P6-G02`) across `DairyStandardization.lean`, `Phase6Witnesses.lean`, and `solve_and_emit.py`.
+  2. Execute Track B (`P6-02b` dry-powder ceiling, `P6-05a` closed-chute `m[4]=0`, `P6-07` `lean_str` + trimmed duplicates) + full Lean & Python `Phase6Gate3` regressions.
+  3. Execute Track C (`SPEC.md §9.3` row-2 sync + template TCB/margin comments), regenerate `Phase6Witnesses.lean`, verify `lake build` + 0-skip tests, and report for closeout.
