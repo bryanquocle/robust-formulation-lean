@@ -85,7 +85,16 @@ theorem checkCoupledValid_nonempty {lim : FSISLimits} {b : Blend}
 /-- `k - 1`, coefficient by coefficient. -/
 def LinCoeff.subOne (k : LinCoeff) : LinCoeff := ⟨k.f - 1, k.w - 1, k.p - 1, k.s - 1⟩
 
-/-- Upper bound of `k` over the coupled box: multipliers `λ = 0` and `λ = 1` on mass closure. -/
+/-- Upper bound of `k` over the coupled box: the Lagrangian dual bound with multipliers
+    `λ = 0` and `λ = 1` on mass closure `f + w + p + s ≤ 1`.
+
+    **Scope (P4-06).** *Soundness* is universal: for every `k` and every composition in the
+    coupled box, `k.eval c ≤ k.coupledUpper ing` (`eval_le_coupledUpper`; no assumption on the
+    coefficients). *Exactness* (the bound equals the supremum over the coupled box) holds when
+    every coefficient is in `{-4, 0, 1}`, which covers all 22 canonical FSIS rows; it is stated
+    in SPEC.md §7 and not proved in Lean. For other magnitudes the bound can be conservative:
+    `k = ⟨0, 0, 0, 2⟩` on a box with moisture `[1/10, 1/10]`, salt `[0, 1]` gives `19/10`
+    against a true supremum of `9/5` (`Phase4Regressions`, P4-06). -/
 def LinCoeff.coupledUpper (k : LinCoeff) (ing : IngredientBox) : Rat :=
   min (k.upper ing) (1 + k.subOne.upper ing)
 
@@ -322,6 +331,27 @@ theorem evaluateCoupled_invalid_iff {lim : FSISLimits} {b : Blend} :
   · intro h
     simp [h]
 
+/-- Coupled finished-product compliance for every mass-closed realization and every yield. -/
+def CoupledCompliant (lim : FSISLimits) (b : Blend) : Prop :=
+  ∀ (r : List Comp) (Y : Rat), RealizesCoupled b r → inInterval Y lim.cookYield →
+    Compliant lim b r Y
+
+/-! ## Frozen Phase 4 benchmark (P4-03, mirrors v1 RT-05) -/
+
+/-- Coupled robust check bound to the frozen `defaultFSISLimits`; callers cannot swap limits. -/
+def checkFrozenCoupledBenchmark (b : Blend) : Bool := checkCoupledRobust defaultFSISLimits b
+
+/-- Coupled verdict bound to the frozen `defaultFSISLimits`. -/
+def evaluateFrozenCoupledBenchmark (b : Blend) : Verdict := evaluateCoupled defaultFSISLimits b
+
+theorem checkFrozenCoupledBenchmark_sound (b : Blend) :
+    checkFrozenCoupledBenchmark b = true → CoupledCompliant defaultFSISLimits b :=
+  fun h => checkCoupledRobust_sound h
+
+theorem evaluateFrozenCoupledBenchmark_verified_sound (b : Blend) :
+    evaluateFrozenCoupledBenchmark b = .verified → CoupledCompliant defaultFSISLimits b :=
+  fun h => evaluateCoupled_verified_sound h
+
 theorem evaluateCoupled_ne_infeasible (lim : FSISLimits) (b : Blend) :
     evaluateCoupled lim b ≠ .infeasible := by
   unfold evaluateCoupled
@@ -476,14 +506,36 @@ theorem checkCoupledRobustOptimal_sound {lim : FSISLimits} {ings : List Ingredie
 
 /-! ## Four-valued coupled verdict with Farkas -/
 
+/-- `evaluateCoupled` on `blendOf ings xs`, upgraded to `infeasible` by a checked Farkas ray on
+    the canonical coupled LP. A weight list whose length differs from `ings` is `.invalid`
+    before any blend is built (P4-01), so extra weights cannot be dropped and missing ones
+    cannot be zero-padded. -/
 def evaluateCoupledWithFarkas (lim : FSISLimits) (ings : List IngredientBox) (xs : List Rat)
     (ray : FarkasCert) : Verdict :=
-  match evaluateCoupled lim (blendOf ings (Vec.ofList xs)) with
-  | .indeterminate =>
-      if checkFarkasIneq (buildCoupledRobustLP lim ings).m (buildCoupledRobustLP lim ings).n
-          (buildCoupledRobustLP lim ings).A (buildCoupledRobustLP lim ings).b ray then .infeasible
-      else .indeterminate
-  | v => v
+  if xs.length != ings.length then .invalid
+  else
+    match evaluateCoupled lim (blendOf ings (Vec.ofList xs)) with
+    | .indeterminate =>
+        if checkFarkasIneq (buildCoupledRobustLP lim ings).m (buildCoupledRobustLP lim ings).n
+            (buildCoupledRobustLP lim ings).A (buildCoupledRobustLP lim ings).b ray then .infeasible
+        else .indeterminate
+    | v => v
+
+/-- **P4-01:** a weight list of the wrong length is `.invalid`, whatever ray is supplied. -/
+theorem evaluateCoupledWithFarkas_length_mismatch
+    (lim : FSISLimits) (ings : List IngredientBox) (xs : List Rat) (ray : FarkasCert)
+    (hlen : xs.length ≠ ings.length) :
+    evaluateCoupledWithFarkas lim ings xs ray = .invalid := by
+  unfold evaluateCoupledWithFarkas
+  simp [hlen]
+
+/-- Any non-`invalid` verdict from `evaluateCoupledWithFarkas` came from a full-length list. -/
+theorem evaluateCoupledWithFarkas_length {lim : FSISLimits} {ings : List IngredientBox}
+    {xs : List Rat} {ray : FarkasCert} (h : evaluateCoupledWithFarkas lim ings xs ray ≠ .invalid) :
+    xs.length = ings.length := by
+  by_cases hl : xs.length = ings.length
+  · exact hl
+  · exact absurd (evaluateCoupledWithFarkas_length_mismatch lim ings xs ray hl) h
 
 theorem evaluateCoupled_infeasible_sound {lim : FSISLimits} {ings : List IngredientBox}
     {xs : List Rat} {ray : FarkasCert}
@@ -494,10 +546,12 @@ theorem evaluateCoupled_infeasible_sound {lim : FSISLimits} {ings : List Ingredi
       (buildCoupledRobustLP lim ings).A (buildCoupledRobustLP lim ings).b ray = true := by
     unfold evaluateCoupledWithFarkas at h
     split at h
+    · cases h
     · split at h
-      · assumption
-      · cases h
-    · exact absurd h (evaluateCoupled_ne_infeasible lim _)
+      · split at h
+        · assumption
+        · cases h
+      · exact absurd h (evaluateCoupled_ne_infeasible lim _)
   have hno := coupledRobustLP_farkas_sound hF
   refine ⟨hno, fun x => ?_⟩
   cases hc : checkCoupledRobust lim (blendOf ings x) with
@@ -511,8 +565,10 @@ theorem evaluateCoupledWithFarkas_verified_sound {lim : FSISLimits} {ings : List
   apply evaluateCoupled_verified_sound
   unfold evaluateCoupledWithFarkas at h
   split at h
-  · split at h <;> cases h
-  · assumption
+  · cases h
+  · split at h
+    · split at h <;> cases h
+    · assumption
 
 /-! ## Coupled Price of Robustness -/
 
