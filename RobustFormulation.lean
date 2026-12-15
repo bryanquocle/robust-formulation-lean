@@ -17,4 +17,7 @@ import RobustFormulation.Phase5Regressions
 import RobustFormulation.DairyStandardization
 import RobustFormulation.Phase6Witnesses
 import RobustFormulation.Phase6Regressions
+import RobustFormulation.CpgLabeling
+import RobustFormulation.Phase7Witnesses
+import RobustFormulation.Phase7Regressions
 import RobustFormulation.AxiomAudit
