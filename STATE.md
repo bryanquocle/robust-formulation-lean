@@ -1,21 +1,23 @@
 # State
 
-- **Phase**: Phase 4 Closed (`1a49667`); Phase 5 Spec Frozen — Ready for Claude Code
-- **Branch / Base**: `main` (local, unpushed)
+- **Phase**: Phase 5 Implemented (`6502917`, `13e65f0`, `37efeac`), awaiting Gemini audit
+- **Branch / Base**: `main` (local, unpushed); spec freeze `81ac5d3`
 - **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (SciPy `1.7.1`)
-- **Latest Verification (`1a49667`)**:
-  - `lake build`: 28 jobs, exit 0, 0 `sorry`, 0 warnings, standard axioms only (`107` theorems in `AxiomAudit.lean`)
-  - `Phase4Attack.lean`: exits 1 on `P4-01` lines `7/8/13` by design; `test_solve_and_emit.py`: 49/49 OK (0 skips)
-  - Frozen v1, `audits/phase-2/`, `audits/phase-3/`, `audits/phase-4/` diff clean
+- **Latest Verification (`37efeac`)**:
+  - `lake build`: 38 jobs, exit 0, 0 `sorry`/`native_decide`/`ofReduceBool`, 0 warnings
+  - `lake env lean RobustFormulation/AxiomAudit.lean`: `262` theorems, standard axioms only
+  - `test_solve_and_emit.py`: 62/62 OK, 0 skips on SciPy 1.7.1, 1.8.0, 1.17.1 (bare python: 40 run, 22 skip)
+  - `Witnesses.lean`, `Phase4Witnesses.lean`, `Phase5Witnesses.lean` regenerate byte-identically
+  - `git diff 1a49667..HEAD` empty on frozen v1 + Phase 4 modules, `data/sausage_ingredients.csv`, `audits/phase-2..4/`
 - **Verified Cost Waterfall (USD/kg raw, `ε = 0`)**:
   - Nominal `Y = 0.90`: `25014841/8125000` (`$3.078750`)
   - v1 Independent Box: `75400032293/20200000000` (`$3.732675`)
-  - Phase 4 Coupled: `2319860921/650000000` (`$3.569017`); PoR `24513357/50000000` (`$0.490267`)
-  - Phase 5a Two-Sided Slab (target): `230823137157/64675000000` (`$3.568970`)
-  - Phase 5b-1 Scale-Robust `0.1 kg` Batch (target): `359947/100000` (`$3.599470`)
-  - Phase 5b-2 Guardbanded + Scale `0.1 kg` Batch (target): `372977/100000` (`$3.729770`)
-- **Next 3 Actions for Claude (per `audits/phase-5/Phase5-Spec-and-Handoff.md`)**:
-  1. Implement `SlabCore.lean` (category-agnostic `BoxSlab`, universal `slabUpper`, `MassBox` ratio-clearing) + `ResidualSlab.lean` + `OperationalMargins.lean`.
-  2. Add `--emit-phase5` to `solve_and_emit.py`, emit `Phase5Witnesses.lean` from `data/sausage_ingredients_p5.csv`, and add Phase 5 unit/determinism tests in `test_solve_and_emit.py`.
-  3. Add `Phase5Regressions.lean`, register all new theorems in `AxiomAudit.lean` & `RobustFormulation.lean`, verify `lake build` + 0-skip tests, and submit for Gemini audit.
+  - Phase 4 Coupled: `2319860921/650000000` (`$3.569017`); PoR `24513357/50000000`
+  - Phase 5a Slab: `230823137157/64675000000` (`$3.568970`); slab PoR `2438846369/4975000000`; fails P4 row 13 only
+  - Case C rescue (slab): `15195533967/3184000000` (`$4.772467`); Case C5 (`beef w_hi = 72/100`) Farkas-infeasible
+  - Phase 5b-1 continuous `144772158772843/40421875000000` (`$3.581530`); 0.1 kg sheet `359947/100000` (`$3.599470`)
+  - Phase 5b-2 continuous `192181516224677/51740000000000` (`$3.714370`); 0.1 kg sheet `372977/100000` (`$3.729770`)
+- **Next Actions**:
+  1. Gemini: Phase 5 audit of `6502917..37efeac` (interpretation notes in DECISIONS).
+  2. Claude: remediate any accepted findings.
 - **Active Blockers**: None.
