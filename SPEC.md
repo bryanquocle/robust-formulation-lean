@@ -186,3 +186,46 @@ Phase 6 proves multi-category generality: `SlabCore.lean`, `Certificates.lean`, 
    - **Case B (Nominal-Passes / Robust-Fails):** Nominal optimum drops to `1847203/61068000` (`≈ 3.0248% < 3.25%` milkfat) on a mass-closed seasonal lot.
    - **Case C (Farkas Infeasibility):** Restricting to `[raw_milk, raw_skim, cream_40]` with `minMSNF = 9.00%` is `.infeasible` with a kernel-checked Farkas ray.
    - **Case D (`21 CFR 131.110(a)` Added-Water Adulteration):** `[0, 0, 8.5%, 0, 8.8%, 82.7%]` (`cream_40` + `nfdm` + `added_water`) satisfies compositional rows `5–9` and is rejected independently by rows `2` (`addedWater = 0`), `3` (`rawMilk ≥ 50%`), and `4` (`nfdm ≤ 3%`).
+
+---
+
+## 10. Phase 7: FDA CPG Nutrition Labeling (`21 CFR 101.9`, `101.54`, `101.61`) on Untouched `SlabCore.lean`
+
+Phase 7 extends multi-category generality to FDA Consumer Packaged Goods (CPG) nutrition labeling (`Choice 7A + C2`): `SlabCore.lean`, `Certificates.lean`, `Checker.lean`, and all Phase 1–6 meat and dairy modules, datasets, and audits remain frozen and unmodified. `CpgLabeling.lean` imports **only** `SlabCore` and `Checker` (zero references to meat or dairy types).
+
+1. **Seven-Coordinate Disjoint Macronutrient Slab (`SlabBox 7`) + Residual Ash + Sodium (`data/cpg_bar_ingredients.csv`):**
+   - Each cold-pressed grain-bar ingredient carries a typed `CpgRole` (`grainBase | solubleFiber | insolubleFiber | cocoaFlavor | nutSeed | binderSyrup | salt`), 7 disjoint mass-fraction COA intervals (`unsatFat`, `satFat`, `protein`, `availCarb`, `solFiber`, `insolFiber`, `moisture`), a non-measured residual-ash interval (`sumLo = 1 - residual.hi`, `sumHi = 1 - residual.lo`), and a separate sodium interval bounded cleanly inside ash (`0 ≤ sodium.lo ≤ sodium.hi ≤ residual.lo`), guaranteeing physical mass conservation $\sum_{i=0}^{6} c_i + \text{na} \le 1$ on every admissible lot.
+   - Linear functionals (per g of `40 g` bar, cold-pressed $Y = 1$): `totalFat = [1,1,0,0,0,0,0]`, `satFat = [0,1,0,0,0,0,0]`, `protein = [0,0,1,0,0,0,0]`, `dietaryFiber = [0,0,0,0,1,1,0]`, `moisture = [0,0,0,0,0,0,1]`, and fiber-adjusted Atwater calories (`21 CFR 101.9(c)(1)(i)(C)`) `calories = [9,9,4,4,2,0,0]` (`2 kcal/g` soluble non-digestible fiber, `0 kcal/g` insoluble fiber).
+   - Upper/lower per-ingredient bounds delegate directly to `SlabCore.slabUpper 7` and `SlabCore.slabLower 7`, lifting via `SlabCore.exists_inSlab` to constructive lot non-emptiness (`checkCpgBlendValid_nonempty`).
+
+2. **Nutrition Facts Rounding Grid (`CpgLabel`) & Regulatory Contract (`defaultCpgLimits`):**
+   - **Product & Serving (`21 CFR 101.12` Table 2):** Grain-based bar with `RACC = 40 g`, `1` bar = `1` serving = `40 g`.
+   - **Rounding Grid (`checkCpgLabelValid`, `21 CFR 101.9(c)`):** Rejects invalid labels (e.g., `123 kcal`, `2.3 g` fat, `117 mg` sodium). Requires `servingG > 0`, `declCalories` (`0`, or `5..50` mult `5`, or `> 50` mult `10`), `declTotalFat` & `declSatFat` (`0`, or `0.5..5` mult `0.5`, or `> 5` mult `1`, with `declSatFat ≤ declTotalFat`), `declFiber` & `declProtein` (`0`, or `≥ 1` mult `1`), and `declSodiumMg` (`0`, or `5..140` mult `5`, or `> 140` mult `10`).
+   - **Default Panel (`defaultCpgLabel`):** `servingG = 40`, `declCalories = 120`, `declTotalFat = 5/2`, `declSatFat = 1`, `declFiber = 6`, `declProtein = 4`, `declSodiumMg = 120`.
+   - **Statutory Compliance & Claims:**
+     - Class I Dietary Fiber (`21 CFR 101.9(g)(4)(i)`, combined indigenous + added fiber per FDA database guidance): actual `≥ 100%` declared (`≥ 6.0 g/40 g`) AND **"High Fiber"** (`21 CFR 101.54(b)`): `≥ 20%` of `28 g` DRV (`≥ 5.6 g/40 g`).
+     - Class II Protein (`21 CFR 101.9(g)(4)(ii)`, indigenous only; no protein claim, so `%DV`/PDCAAS under `101.9(c)(7)` is not triggered): actual `≥ 80%` declared (`≥ 3.2 g/40 g`).
+     - `120%` Third-Group Excess Caps (`21 CFR 101.9(g)(5)`): Calories `≤ 144 kcal`, Total Fat `≤ 3.0 g`, Sat Fat `≤ 1.20 g`, Sodium `≤ 144 mg` per `40 g` bar.
+     - Disclosure-free Low Fat (`21 CFR 101.54(d)(1)` + `101.62(b)(2)`): Total Fat `≤ 3 g` per `40 g` RACC (avoids mandatory proximate fat disclosure on the fiber claim).
+     - **"Low Sodium"** (`21 CFR 101.61(b)(4)`): Sodium `≤ 140 mg` per `40 g` RACC.
+     - General Disclosure Ceilings (`21 CFR 101.13(h)(1)`): `totalFat ≤ 13 g`, `satFat ≤ 4 g`, `sodium ≤ 480 mg` proved implied by the tighter ceilings above.
+   - **House Specs (not CFR):** `grainBase ≥ 40%`, `insolubleFiber ≤ 8%`, `cocoaFlavor ≥ 5%`, `nutSeed ≥ 2%`, `binderSyrup ≥ 22%`, `salt ∈ [0.5%, 0.7%]`, `moisture ∈ [7%, 16%]`.
+   - **Explicit Exclusions (outside TCB):** Supplier COA honesty, 12-unit composite AOAC analytical variance (`101.9(g)(2)`), thermal moisture bake-loss (`Y = 1` cold-pressed only), added vs. intrinsic sugars, cholesterol, trans fat, micronutrients/vitamins, PDCAAS protein claims (`101.9(c)(7)`), allergen labeling, and NIST Handbook 133 net-weight checkweighing.
+
+3. **Canonical 20-Row CPG LPs & 3-Tier `500 kg` Batch Verification (`buildCpgSlabLP`, `buildCpgBoxLP`, `buildCpgScaleLP`):**
+   - **Rows `0–1`:** $\sum x_j = 1$ (unshifted); **Rows `2–8`:** role constraints (`grainBase ≥ 40%`, `insolubleFiber ≤ 8%`, `cocoaFlavor ≥ 5%`, `nutSeed ≥ 2%`, `binderSyrup ≥ 22%`, `salt ≥ 0.5%`, `salt ≤ 0.7%`); **Rows `9–19`:** `kcal_120` (9), `fat_120` (10), `fat_low_3g` (11), `sfat_120` (12), `fib_c1` (13), `fib_high` (14), `prot_c2` (15), `na_120` (16), `na_low_140` (17), `mois_min` (18), `mois_max` (19).
+   - **500 kg Batch Scale (`defaultCpgScale`):** `batchMassKg = 500`, `taus = [1/1000, 1/1000, 1/1000, 1/1000, 1/1000, 1/1000, 1/10000]` (`±0.5 kg` bulk bins `0–5`, `±0.05 kg` micro-scale `sea_salt` bin `6`). Rows `0–1` stay unshifted; rows `2–19` shift by $\sum |a_{ij} - \text{rhs}_i|\tau_j$ via `SlabCore.symMassBox_ratio_ge`.
+   - **Day-1 Gate-3 Hardening:** All three verification tiers upfront — Generic (`evaluateCpgBatch`), Designated (`evaluateDesignatedCpgBatch` binding `defaultCpgLimits`, `defaultCpgScale`, canonical 7-role order, distinct trimmed names `cpgTrimName`, `0.1 kg` grid `checkCpgOnGrid 10`), and Frozen (`evaluateFrozenCpgBatchSheet` in `Phase7Witnesses.lean` binding `bars7`) — alongside length-guarded `evaluateCpgWithFarkas`, exact `Fraction(parse_decimal(...))` CSV ingestion, immutable Python constants, strict CSV identifier hygiene + lossless `lean_str`, and explicit `0.368 mg/bar` worst-case protein margin disclosure on `batch_sheet_sound`.
+
+4. **Verified Target Phase 7 Benchmark Numbers (`data/cpg_bar_ingredients.csv`, USD/kg Batch, `ε = 0`):**
+   - **Nominal Optimum:** `852307/380000` (`$2.242913/kg`)
+   - **Independent-Box Optimum:** `8435529/3595000` (`$2.346461/kg`; Box PoR `28291471/273220000` = `+$0.103548/kg`)
+   - **`SlabBox 7` Optimum:** `2111917/907200` (`$2.327951/kg`; Slab PoR `36644437/430920000` = `+$0.085038/kg`)
+   - **Box Over-Conservatism Eliminated:** `301851469/16306920000` (`$0.018511/kg`, `17.88%` of box PoR; slab opt fails box row `9` `kcal_120` only).
+   - **Tight-Calorie Feasibility Separation (`declCalories = 110`):** Independent box is **Farkas-infeasible** while `SlabBox 7` remains `.verified` at `9915709/3546250` (`$2.796111/kg`).
+   - **`500 kg` Scale-Robust Continuous Optimum:** `156080833029/65590000000` (`$2.379644/kg`; `x_j ≥ τ_j` holds on all 7 ingredients).
+   - **Executable `0.1 kg`-Grid `500 kg` Batch Sheet (`12,500` bars):** `[2903/10, 173/10, 393/10, 289/10, 53/5, 111, 13/5]` kg = `119137/50000` (`$2.382740/kg`), `.verified` under `evaluateFrozenCpgBatchSheet` (`0.368 mg/bar` worst-case protein margin: `800172/250025 g` vs `16/5 g`).
+   - **Case B1 (Rounding Trap):** Nominal bar at `[48333/76000, 0, 1019/15200, 1/20, 1/50, 11/50, 7/1000]` (`1689449/760000` = `$2.222959/kg`) hits `28/5 = 5.60 g` High Fiber, which rounds UP to `6 g` (`101.9(c)(6)(i)`) and immediately violates Class I `101.9(g)(4)(i)` (`≥ 6.0 g`) even at nominal.
+   - **Case B2 (Adverse COA Lot):** Under a mass-closed adverse COA lot, nominal optimum drops to `382949/76000` (`5.0388 g/bar < 5.6 g` High Fiber & `< 6.0 g` Class I) while slab optimum holds at exact `6 g/bar`.
+   - **Case C (`declCalories = 100`):** Certified `.infeasible` via `SlabBox 7` Farkas ray.
+   - **Case D (Claim / Disclosure Rejections):** High-fat + high-salt `[50/100, 6/100, 8/100, 5/100, 8/100, 22/100, 1/100]` fails rows `[8, 10, 11, 16, 17]`; disclosure-only high-fat `[503/1000, 60/1000, 80/1000, 50/1000, 80/1000, 220/1000, 7/1000]` fails rows `[10, 11]`.
