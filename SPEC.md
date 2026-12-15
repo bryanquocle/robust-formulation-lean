@@ -92,6 +92,29 @@ Every evaluation returns `verified | infeasible | indeterminate | invalid`:
 ## 6. 4-Phase Roadmap
 
 - **Phase 1 (Complete):** Repo skeleton, hardened `SPEC.md`, COA CSV with roles/protein groups, compiling starter Lean 4 types/checker.
-- **Phase 2 (Complete + Audit Remediation Pending — Claude):** Core theorems proved (`435939c`); Phase 2 adversarial audit remediation (`RT-00`–`RT-08`, `G-01`–`G-03`) logged in `DECISIONS.md` and `audits/phase-2/Gemini-Dispositions-and-Remediation-Handoff.md`.
-- **Phase 3 (Claude + Gemini audit):** Python `Decimal`-validated HiGHS solver $\to$ `Witnesses.lean` covering Cases A–D (`buildRobustLP` + `farkasIneq` + `ε = 0` Price of Robustness).
-- **Phase 4 (Optional V2):** Coupled physical simplex uncertainty $f_j + w_j + p_j + \text{ash}_j = 1$ to tighten conservative box bounds.
+- **Phase 2 (Complete + Closed):** Core theorems proved (`435939c`); adversarial audit remediated (`5367e25`, `47f10e3`, `6788309`).
+- **Phase 3 (Complete + Closed):** Python `Decimal`-validated HiGHS solver $\to$ `Witnesses.lean` Cases A–D, canonical LP bridge, cross-SciPy determinism (`ad62966`).
+- **Phase 4 (Active — Coupled Mass-Closure Simplex):** Physical mass conservation $f_j + w_j + p_j + s_j \le 1$ via exact Lagrangian duality ($\lambda \in \{0, 1\}$) in additive modules (`CoupledSimplex.lean`, `Phase4Witnesses.lean`, `Phase4Regressions.lean`).
+
+---
+
+## 7. Phase 4: Coupled Mass-Closure Uncertainty ($f + w + p + s \le 1$)
+
+All v1 modules (`BoxRobust.lean`, `RobustLP.lean`, `Witnesses.lean`) remain frozen and unmodified. Phase 4 adds physical mass closure per ingredient:
+
+1. **Coupled Realization & Non-Emptiness Guard:**
+   - `Comp.InCoupledBox c ing := c.InBox ing ∧ c.fat + c.moisture + c.protein + c.salt ≤ 1`, lifted to `RealizesCoupled b r`.
+   - `checkCoupledLineValid` adds the non-emptiness guard `ing.fat.lo + ing.moisture.lo + ing.protein.lo + ing.salt.lo ≤ 1` (guarantees every valid ingredient has at least the point `(fat.lo, moisture.lo, protein.lo, salt.lo)` in its coupled box).
+2. **Exact Lagrangian-Dual Upper Bound (`coupledUpper`):**
+   - For any `k : LinCoeff` and `c.InCoupledBox ing`: for any multiplier $\lambda \ge 0$, `k.eval c ≤ λ + (k - λ·1).upper ing`.
+   - For all Phase 4 functionals ($k_i \in \{-4, 0, 1\}$), $\lambda \in \{0, 1\}$ attains the exact supremum over the coupled box:
+     $$\text{coupledUpper}(k, \text{ing}) := \min\!\big(\text{upper}(k, \text{ing}),\; 1 + \text{upper}(k - \mathbf{1}, \text{ing})\big).$$
+   - Lower-bound rows (`protein`, `saltLo`, `shrink`) are unchanged because $k_i \ge 0$ attains its minimum at the independent lower corner `lo` (already valid whenever $\sum \text{lo} \le 1$).
+3. **Canonical Coupled LP, Soundness & Price of Robustness:**
+   - `coupledRobust`: `CoupledEndpoints lim b` (using `coupledUpper` on `fat`, `branch1`, `branch2`, `saltHi`) implies `Compliant lim b r Y` for every `RealizesCoupled b r` and `Y ∈ [Y_lo, Y_hi]`.
+   - `buildCoupledRobustLP lim ings`: canonical 22-row LP with bidirectional bridge theorems (`coupledRobustLP_feasible_endpoints`, `coupledRobustLP_of_endpoints`, `coupledRobustLP_farkas_sound`), `checkCoupledRobustOptimal`, `evaluateCoupled`, `evaluateCoupledWithFarkas`, and `checkCoupledPriceOfRobustness` (which additionally requires every nominal composition in `noms` to satisfy `f + w + p + s ≤ 1`).
+4. **Target Verified Phase 4 Benchmark Numbers (from `data/sausage_ingredients.csv`, `Y ∈ [0.88, 0.92]`, nominal `Y = 0.90`):**
+   - **Coupled robust optimum:** `2319860921/650000000` (`$3.569017/kg` raw batch)
+   - **Coupled Price of Robustness (`ε = 0`):** `24513357/50000000` (`$0.490267/kg` raw batch, `+15.92%`)
+   - **Box over-conservatism eliminated:** `1719064309/10504000000` (`$0.163658/kg` raw batch, `25.03%` of the v1 box premium)
+   - **Strict separation:** Coupled-optimal blend is `.verified` under `evaluateCoupled` while `.indeterminate` under v1 `evaluate` (failing Row 13 only via unphysical `>100%` meat corners).
