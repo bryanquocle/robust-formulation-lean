@@ -30,6 +30,29 @@ model is cold-pressed, yield 1); added versus intrinsic sugars, cholesterol, tra
 micronutrients; PDCAAS protein claims (101.9(c)(7)); allergen declarations; NIST Handbook 133
 net-weight checkweighing; and real scale delivery outside the declared `± B τ j` box.
 
+**Regulatory scope (Gate 3, P7-02, P7-03, P7-06).**
+* `defaultCpgLabel` / `defaultCpgLimits` are a synthetic **enforcement-tolerance challenge**
+  (21 CFR 101.9(g)(4)–(5)): a declared panel on the rounding grid that every admissible lot must
+  meet within the Class I / Class II / 120% tolerances. They are not a representative commercial
+  Nutrition Facts declaration: the nominal batch rounds (101.9(c), half-up) to
+  `⟨40, 120, 5/2, 1/2, 7, 4, 95⟩`, not to `defaultCpgLabel`. `checkCpgRepRounding` is the separate
+  representative-rounding check; reasonable deviations under 101.9(g)(6) (cGMP) are not modeled.
+* The claim rows (High Fiber `≥ 5.6 g`, disclosure-free fat `≤ 3 g`, Low Sodium `≤ 140 mg`) are
+  modeled only for the 40 g grain-bar RACC (101.12 Table 2). For a small RACC (`servingG ≤ 30`)
+  the per-50 g side clauses of 101.61(b)(4) and 101.62(b)(2) are **not** implemented.
+* `solFiber` / `insolFiber` are compositional fractions. They do not establish that the fiber is
+  FDA "dietary fiber" with a physiological effect (101.9(c)(6)(i); FDA's dietary-fiber Q&A and
+  its enforcement discretion for inulin-type fructans and mixed plant cell-wall fibers).
+* The Atwater vector `[9, 9, 4, 4, 2, 0, 0]` assumes a clean split between digestible
+  carbohydrate and soluble / insoluble fiber and excludes sugar alcohols (101.9(c)(1)(i)(C)).
+* Protein is Class II on the assumption that it is indigenous (101.9(g)(3)–(4)); the 101.9(c)(7)
+  PDCAAS `< 20%` "not a significant source of protein" trigger is outside the model.
+* `cpgCompliant_disclosure_clear` covers total fat, saturated fat and sodium only; cholesterol
+  (`≤ 60 mg`, 101.13(h)(1)) is outside the model.
+* Identifiers: `cpgTrimName` trims only ASCII `Char.isWhitespace` (space, tab, CR, LF) so that it
+  reduces in the kernel. Full Unicode hygiene (control / format characters, invisible names,
+  NFC duplicates) is enforced at CSV ingestion in `python/solve_and_emit.py`, not here.
+
 Names carry a `cpg` / `Cpg` / `g` prefix so the module coexists with the meat and dairy names.
 -/
 
@@ -85,7 +108,8 @@ structure CpgLabel where
   deriving Repr, DecidableEq
 
 /-- One 40 g bar (RACC, 21 CFR 101.12 Table 2): 120 kcal, 2.5 g fat, 1 g sat fat, 6 g fiber,
-    4 g protein, 120 mg sodium. -/
+    4 g protein, 120 mg sodium. A synthetic enforcement-tolerance challenge (101.9(g)(4)–(5)),
+    not a representative Nutrition Facts declaration (see `checkCpgRepRounding`). -/
 def defaultCpgLabel : CpgLabel := ⟨40, 120, 5/2, 1, 6, 4, 120⟩
 
 structure CpgLimits where
@@ -118,7 +142,9 @@ structure CpgLimits where
     `≥ 5%`, nut/seed `≥ 2%`, binder syrup `≥ 22%`, salt in `[0.5%, 0.7%]`, moisture in
     `[7%, 16%]`.
 
-    **Excluded (outside the trusted base):** see the module header. -/
+    **Scope:** claim thresholds are for the 40 g grain-bar RACC only (no small-RACC per-50 g
+    clauses); fiber rows are compositional, not dietary-fiber eligibility; protein is Class II
+    without PDCAAS. **Excluded (outside the trusted base):** see the module header. -/
 def defaultCpgLimits : CpgLimits :=
   { label := defaultCpgLabel, minGrainBase := 2/5, maxInsolFiberAdded := 2/25, minCocoa := 1/20,
     minNutSeed := 1/50, minBinderSyrup := 11/50, minSalt := 1/200, maxSalt := 7/1000,
@@ -414,7 +440,8 @@ def CpgBoxCompliant (lim : CpgLimits) (b : CpgBlend) : Prop :=
 
 /-- **Disclosure implication (21 CFR 101.13(h)(1)).** Under `defaultCpgLimits`, any compliant
     40 g bar carries at most 13 g total fat, 4 g saturated fat and 480 mg sodium, so no
-    disclosure statement is triggered. -/
+    disclosure statement is triggered for these three nutrients. Cholesterol (`≤ 60 mg`) is
+    outside the model and is not verified. -/
 theorem cpgCompliant_disclosure_clear {b : CpgBlend} {r : List CpgComp} {na : List Rat}
     (h : CpgCompliant defaultCpgLimits b r na) :
     40 * gRealSum cpgTotalFatK b r ≤ 13 ∧ 40 * gRealSum cpgSatFatK b r ≤ 4 ∧
@@ -563,8 +590,87 @@ def checkCpgLimitsValid (lim : CpgLimits) : Bool :=
   decide (0 ≤ lim.maxFatClaimG) && decide (0 ≤ lim.minHighFiberG) &&
   decide (0 ≤ lim.maxLowSodiumMg)
 
+/-! ## Representative rounding (21 CFR 101.9(c), half-up) -/
+
+/-- `lo ≤ v < hi`. -/
+def cpgBand (v lo hi : Rat) : Bool := decide (lo ≤ v) && decide (v < hi)
+
+theorem cpgBand_sound {v lo hi : Rat} (h : cpgBand v lo hi = true) : lo ≤ v ∧ v < hi := by
+  simp only [cpgBand, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h
+
+/-- Calories (101.9(c)(1)): `v` kcal rounds to the declared `d` (below 5 → 0; to 50 nearest 5;
+    above 50 nearest 10; halves round up). -/
+def cpgCaloriesMatchesRep (v d : Rat) : Bool :=
+  cpgCaloriesOnGrid d &&
+  (if d = 0 then cpgBand v 0 5
+   else if d = 5 then cpgBand v 5 (15/2)
+   else if d < 50 then cpgBand v (d - 5/2) (d + 5/2)
+   else if d = 50 then cpgBand v (95/2) 55
+   else cpgBand v (d - 5) (d + 5))
+
+/-- Fat grams (101.9(c)(2)): below 0.5 g → 0; to 5 g nearest 0.5 g; above 5 g nearest 1 g. -/
+def cpgFatMatchesRep (v d : Rat) : Bool :=
+  cpgFatOnGrid d &&
+  (if d = 0 then cpgBand v 0 (1/2)
+   else if d = 1/2 then cpgBand v (1/2) (3/4)
+   else if d < 5 then cpgBand v (d - 1/4) (d + 1/4)
+   else if d = 5 then cpgBand v (19/4) (11/2)
+   else cpgBand v (d - 1/2) (d + 1/2))
+
+/-- Fiber and protein grams (101.9(c)(6)–(7)): below 0.5 g → 0; whole grams from 1 g. Values in
+    `[1/2, 1)` are declared as the text "less than 1 g", which no numeric `d` matches. -/
+def cpgGramMatchesRep (v d : Rat) : Bool :=
+  cpgGramOnGrid d &&
+  (if d = 0 then cpgBand v 0 (1/2)
+   else if d = 1 then cpgBand v 1 (3/2)
+   else cpgBand v (d - 1/2) (d + 1/2))
+
+/-- Sodium mg (101.9(c)(4)): below 5 mg → 0; to 140 mg nearest 5; above 140 mg nearest 10. -/
+def cpgSodiumMatchesRep (v d : Rat) : Bool :=
+  cpgSodiumOnGrid d &&
+  (if d = 0 then cpgBand v 0 5
+   else if d = 5 then cpgBand v 5 (15/2)
+   else if d < 140 then cpgBand v (d - 5/2) (d + 5/2)
+   else if d = 140 then cpgBand v (275/2) 145
+   else cpgBand v (d - 5) (d + 5))
+
+/-- **Representative rounding.** The label is on the grid and each of the six declared values is
+    what the realization `(b, r, na)` rounds to per serving. Separate from the enforcement rows
+    (`cpgRowWith`), which check 101.9(g) tolerances against the declared panel. -/
+def checkCpgRepRounding (lbl : CpgLabel) (b : CpgBlend) (r : List CpgComp) (na : List Rat) :
+    Bool :=
+  checkCpgLabelValid lbl &&
+  cpgCaloriesMatchesRep (lbl.servingG * gRealSum cpgKcalK b r) lbl.declCalories &&
+  cpgFatMatchesRep (lbl.servingG * gRealSum cpgTotalFatK b r) lbl.declTotalFat &&
+  cpgFatMatchesRep (lbl.servingG * gRealSum cpgSatFatK b r) lbl.declSatFat &&
+  cpgGramMatchesRep (lbl.servingG * gRealSum cpgFiberK b r) lbl.declFiber &&
+  cpgGramMatchesRep (lbl.servingG * gRealSum cpgProteinK b r) lbl.declProtein &&
+  cpgSodiumMatchesRep (1000 * lbl.servingG * gNaSum b na) lbl.declSodiumMg
+
+theorem checkCpgRepRounding_sound {lbl : CpgLabel} {b : CpgBlend} {r : List CpgComp}
+    {na : List Rat} (h : checkCpgRepRounding lbl b r na = true) :
+    checkCpgLabelValid lbl = true ∧
+    cpgCaloriesMatchesRep (lbl.servingG * gRealSum cpgKcalK b r) lbl.declCalories = true ∧
+    cpgFatMatchesRep (lbl.servingG * gRealSum cpgTotalFatK b r) lbl.declTotalFat = true ∧
+    cpgFatMatchesRep (lbl.servingG * gRealSum cpgSatFatK b r) lbl.declSatFat = true ∧
+    cpgGramMatchesRep (lbl.servingG * gRealSum cpgFiberK b r) lbl.declFiber = true ∧
+    cpgGramMatchesRep (lbl.servingG * gRealSum cpgProteinK b r) lbl.declProtein = true ∧
+    cpgSodiumMatchesRep (1000 * lbl.servingG * gNaSum b na) lbl.declSodiumMg = true := by
+  simp only [checkCpgRepRounding, Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
+  exact ⟨h0, h1, h2, h3, h4, h5, h6⟩
+
+theorem checkCpgRepRounding_implies_labelValid {lbl : CpgLabel} {b : CpgBlend}
+    {r : List CpgComp} {na : List Rat} (h : checkCpgRepRounding lbl b r na = true) :
+    checkCpgLabelValid lbl = true :=
+  (checkCpgRepRounding_sound h).1
+
 /-- Ingredient name with leading and trailing `Char.isWhitespace` (space, tab, CR, LF) removed,
-    as a character list (`String.trimAscii` is kernel-stuck on byte-array strings). -/
+    as a character list (`String.trimAscii` is kernel-stuck on byte-array strings). Intentionally
+    ASCII-only: `\x0b`, `\x0c`, U+00A0 and U+200B are not trimmed here. The CSV ingestion
+    (`validate_cpg_csv`) rejects Unicode control / format characters, invisible names and NFC
+    duplicates before any name reaches Lean. -/
 def cpgTrimName (n : String) : List Char :=
   ((n.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
 
@@ -714,7 +820,8 @@ theorem evaluateCpg_ne_infeasible (lim : CpgLimits) (b : CpgBlend) :
   · intro h; cases h
   · split <;> (intro h; cases h)
 
-/-- CPG check bound to the frozen `defaultCpgLimits`. -/
+/-- CPG check bound to the frozen `defaultCpgLimits` only; the blend's ingredients are the
+    caller's (the frozen ingredient binding is `checkFrozenCpgBatchSheet` in the witness module). -/
 def checkFrozenCpgBenchmark (b : CpgBlend) : Bool := checkCpgSlabRobust defaultCpgLimits b
 
 /-- CPG verdict bound to the frozen `defaultCpgLimits`. -/
