@@ -1,5 +1,7 @@
 # Robust Food Formulation in Lean 4 (`robust-formulation-lean`)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25260307.svg)](https://doi.org/10.5281/zenodo.25260307)
+
 **`v0.8.1`** — A formally verified robust optimization and certificate-checking kernel in core **Lean 4 (`v4.36.0`, zero Mathlib)** for food formulation, standardization, nutrition labeling, and emergency ration design under supplier Certificate of Analysis (COA) variability, scale/hopper weighing tolerances, universal dietary fiber-energy uncertainty, and individual portion heterogeneity.
 
 Rather than trusting floating-point LP solver output or opaque heuristics, an untrusted Python/HiGHS solver finds candidate formulations, dual multipliers, and Farkas infeasibility rays, reconstructs **exact rational (`Rat`) certificates**, and submits them to Lean 4's kernel (`decide +kernel`). Every accepted batch sheet carries a machine-checked universal proof over the entire modeled polytope—every admissible ingredient lot, trace assay, weighing error box, fiber-energy factor, and portion-size deviation simultaneously.
@@ -100,7 +102,7 @@ See [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md) for Windows PowerShell commands, 
 ## Citation & License
 
 - **License:** [Apache-2.0](LICENSE) (`Copyright 2026 Bryan Quoc Le, Mendocino Food Consulting LLC`).
-- **Citation:** See [`CITATION.cff`](CITATION.cff) or Zenodo metadata in [`.zenodo.json`](.zenodo.json).
+- **Citation:** Le, B. Q. (2026). *robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4*. Zenodo. [doi:10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307) (all versions; v0.8.1 is [10.5281/zenodo.25260308](https://doi.org/10.5281/zenodo.25260308)). See also [`CITATION.cff`](CITATION.cff).
 
 ## Acknowledgments
 
