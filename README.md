@@ -101,3 +101,13 @@ See [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md) for Windows PowerShell commands, 
 
 - **License:** [Apache-2.0](LICENSE) (`Copyright 2026 Bryan Quoc Le, Mendocino Food Consulting LLC`).
 - **Citation:** See [`CITATION.cff`](CITATION.cff) or Zenodo metadata in [`.zenodo.json`](.zenodo.json).
+
+## Acknowledgments
+
+This project was built with three AI models in fixed roles. Bryan Quoc Le directed the work and is responsible for its contents.
+
+- **Gemini (Google DeepMind): Architect.** Wrote the phase specifications and adjudicated each audit gate.
+- **ChatGPT (OpenAI): Adversary.** Red-teamed each phase. The attack replays in [`audits/`](audits/) come from these rounds.
+- **Claude (Anthropic): Implementer.** Wrote the Lean and Python code and the remediations (credited in commit `Co-Authored-By` lines).
+
+The models are credited as tools, not authors. The full audit trail for every phase is in [`audits/`](audits/).
