@@ -259,13 +259,19 @@ theorem scaleSlabLP_feasible_sound {lim : FSISLimits} {band : Rat}
   simp only [buildScaleSlabLP, hsh, ↓reduceIte, mulVec, dot_eq_vsum, scaleShift] at r
   exact symMassBox_ratio_ge hsum hτ (fun j hj => (hμ j hj).2) r
 
+/-- A usable weighing spec: positive batch mass, one non-negative tolerance per line with
+    `∑ τ < 1`, and a non-negative seasoning band. -/
+def checkScaleValid (ings : List SlabIngredientBox) (scale : ScaleSpec) : Bool :=
+  decide (0 < scale.batchMassKg) && scale.taus.length == ings.length &&
+  scale.taus.all (fun t => decide (0 ≤ t)) &&
+  decide (vsum ings.length (Vec.ofList scale.taus) < 1) && decide (0 ≤ scale.seasoningBand)
+
 /-- Optimal certificate for the scale-robust LP, with valid inputs and tolerances. -/
 def checkScaleSlabOptimal (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
     (cert : PrimalDualCert) : Bool :=
   let lp := buildScaleSlabLP lim ings scale.taus scale.seasoningBand
   checkSlabBlendValid lim (slabBlendOf ings (Vec.ofList cert.primal)) &&
-  scale.taus.length == ings.length && scale.taus.all (fun t => decide (0 ≤ t)) &&
-  decide (vsum ings.length (Vec.ofList scale.taus) < 1) && decide (0 ≤ scale.seasoningBand) &&
+  checkScaleValid ings scale &&
   checkPrimalDual lp.m lp.n lp.A lp.b lp.c cert
 
 theorem checkScaleSlabOptimal_sound {lim : FSISLimits} {ings : List SlabIngredientBox}
@@ -281,8 +287,8 @@ theorem checkScaleSlabOptimal_sound {lim : FSISLimits} {ings : List SlabIngredie
       (∀ i < scaleM, (buildScaleSlabLP lim ings scale.taus scale.seasoningBand).b i ≤
         mulVec (buildScaleSlabLP lim ings scale.taus scale.seasoningBand).A ings.length x' i) →
       slabLpCost ings (Vec.ofList cert.primal) ≤ slabLpCost ings x' + cert.epsilon := by
-  simp only [checkScaleSlabOptimal, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨hv, _⟩, _⟩, hτ⟩, _⟩, hpd⟩ := h
+  simp only [checkScaleSlabOptimal, checkScaleValid, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hv, ⟨⟨⟨_, _⟩, hτ⟩, _⟩⟩, hpd⟩ := h
   have hs := checkPrimalDual_sound hpd
   have hg : checkYieldGuard lim.cookYield = true := by
     simp only [checkSlabBlendValid, Bool.and_eq_true] at hv; exact hv.1.1.1.1
@@ -305,10 +311,18 @@ def checkPlantRows (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : S
         (Vec.ofList masses j - scale.batchMassKg * Vec.ofList scale.taus j)
         (Vec.ofList masses j + scale.batchMassKg * Vec.ofList scale.taus j))))
 
+/-- Input validity for a plant batch sheet: one non-negative mass per line, masses summing to
+    the declared batch mass, a valid weighing spec and a valid normalized blend. -/
+def checkPlantInputsValid (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
+    (masses : List Rat) : Bool :=
+  masses.length == ings.length && checkScaleValid ings scale &&
+  masses.all (fun m => decide (0 ≤ m)) &&
+  decide (vsum ings.length (Vec.ofList masses) = scale.batchMassKg) &&
+  checkSlabBlendValid lim (batchBlend ings masses)
+
 def checkPlantBatch (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
     (masses : List Rat) : Bool :=
-  masses.length == ings.length && scale.taus.length == ings.length &&
-  checkSlabBlendValid lim (batchBlend ings masses) &&
+  checkPlantInputsValid lim ings scale masses &&
   decide (roleSum .seasoning (batchBlend ings masses).toBlend = lim.seasoningTarget) &&
   decide (0 < vsum ings.length (fun j =>
     Vec.ofList masses j - scale.batchMassKg * Vec.ofList scale.taus j)) &&
@@ -316,15 +330,14 @@ def checkPlantBatch (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : 
 
 def evaluatePlantBatch (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
     (masses : List Rat) : Verdict :=
-  if masses.length != ings.length then .invalid
-  else if checkSlabBlendValid lim (batchBlend ings masses) = false then .invalid
+  if checkPlantInputsValid lim ings scale masses = false then .invalid
   else if checkPlantBatch lim ings scale masses then .verified
   else .indeterminate
 
 theorem evaluatePlantBatch_length_mismatch (lim : FSISLimits) (ings : List SlabIngredientBox)
     (scale : ScaleSpec) (masses : List Rat) (hlen : masses.length ≠ ings.length) :
     evaluatePlantBatch lim ings scale masses = .invalid := by
-  unfold evaluatePlantBatch; simp [hlen]
+  unfold evaluatePlantBatch; simp [checkPlantInputsValid, hlen]
 
 /-- **Plant batch soundness.** A passing batch sheet stays compliant (with realized seasoning in
     the band) for every actual weighing within `±B τ j` kg of each sheet mass, every residual-slab
@@ -337,8 +350,9 @@ theorem checkPlantBatch_sound {lim : FSISLimits} {ings : List SlabIngredientBox}
       SlabBandCompliant lim scale.seasoningBand
         (slabBlendOf ings (fun j => m j / vsum ings.length m)) := by
   intro m hm
-  simp only [checkPlantBatch, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨⟨_, _⟩, hv⟩, _⟩, hpos⟩, hrows⟩ := h
+  simp only [checkPlantBatch, checkPlantInputsValid, Bool.and_eq_true, decide_eq_true_eq,
+    beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hv⟩, _⟩, hpos⟩, hrows⟩ := h
   have hS : 0 < vsum ings.length m := by
     have := vsum_le (fun j hj => (hm j hj).2.1); grind
   apply bandCompliant_of_rows (checkSlabBlendValid_yieldGuard hv)
@@ -357,9 +371,30 @@ theorem evaluatePlantBatch_verified_sound {lim : FSISLimits} {ings : List SlabIn
   split at h
   · cases h
   · split at h
+    · assumption
     · cases h
-    · split at h
-      · assumption
-      · cases h
+
+theorem ofList_nonneg_of_all {l : List Rat} (h : l.all (fun t => decide (0 ≤ t)) = true)
+    (j : Nat) : 0 ≤ Vec.ofList l j := by
+  simp only [Vec.ofList, List.all_eq_true, decide_eq_true_eq] at h ⊢
+  rw [List.getD_eq_getElem?_getD]
+  cases hj : l[j]? with
+  | none => exact Rat.le_refl
+  | some v => exact h v (List.mem_of_getElem? hj)
+
+/-- **Non-vacuity.** A passing batch sheet lies in its own weighing box (`m := Vec.ofList
+    masses`), so `checkPlantBatch_sound` is never vacuously true. -/
+theorem checkPlantBatch_nonempty {lim : FSISLimits} {ings : List SlabIngredientBox}
+    {scale : ScaleSpec} {masses : List Rat} (h : checkPlantBatch lim ings scale masses = true) :
+    let m := Vec.ofList masses
+    ∀ j < ings.length, 0 ≤ m j ∧ m j - scale.batchMassKg * Vec.ofList scale.taus j ≤ m j ∧
+      m j ≤ m j + scale.batchMassKg * Vec.ofList scale.taus j := by
+  intro m j _
+  simp only [checkPlantBatch, checkPlantInputsValid, checkScaleValid, Bool.and_eq_true,
+    decide_eq_true_eq, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨_, ⟨⟨⟨⟨hB, _⟩, hτ⟩, _⟩, _⟩⟩, hm⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h
+  have h0 : 0 ≤ scale.batchMassKg * Vec.ofList scale.taus j :=
+    Rat.mul_nonneg (Rat.le_of_lt hB) (ofList_nonneg_of_all hτ j)
+  exact ⟨ofList_nonneg_of_all hm j, by grind, by grind⟩
 
 end RobustFormulation

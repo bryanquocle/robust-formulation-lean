@@ -113,4 +113,39 @@ theorem adversarial_exits_massbox :
         Vec.ofList batch1 0 + defaultScale.batchMassKg * Vec.ofList defaultScale.taus 0) := by
   decide +kernel
 
+/-! ## 7. Plant input validation (Gemini Phase 5 audit)
+
+Each malformed weighing spec or batch sheet is `.invalid`, not vacuously `.verified`. -/
+
+/-- Case D meatless slurry (sums to 100 kg). -/
+def meatlessSlurry : List Rat := [0, 0, 768/10, 20, 17/10, 15/10]
+
+def negTauScale : ScaleSpec := { defaultScale with taus := List.replicate 6 (-5/10000) }
+def negMassScale : ScaleSpec := { defaultScale with batchMassKg := -100 }
+def noTauScale : ScaleSpec := { defaultScale with taus := [] }
+def negBandScale : ScaleSpec := { defaultScale with seasoningBand := -1 }
+
+theorem plant_rejects_negative_taus :
+    evaluatePlantBatch L ings5 negTauScale meatlessSlurry = .invalid := by decide +kernel
+theorem plant_rejects_negative_batch_mass :
+    evaluatePlantBatch L ings5 negMassScale slabMasses = .invalid := by decide +kernel
+theorem plant_rejects_negative_masses :
+    evaluatePlantBatch L ings5 defaultScale (batch1.map (-·)) = .invalid := by decide +kernel
+theorem plant_rejects_wrong_tau_length :
+    evaluatePlantBatch L ings5 noTauScale batch1 = .invalid := by decide +kernel
+theorem plant_rejects_negative_band :
+    evaluatePlantBatch L ings5 negBandScale batch1 = .invalid := by decide +kernel
+/-- Sheet masses ×10 sum to 1000 kg against a declared 100 kg batch. -/
+theorem plant_rejects_mass_sum_mismatch :
+    evaluatePlantBatch L ings5 defaultScale (batch1.map (· * 10)) = .invalid := by decide +kernel
+theorem batch1_inputs_valid : checkPlantInputsValid L ings5 defaultScale batch1 = true := by
+  decide +kernel
+theorem batch1_nonempty :
+    ∀ j < ings5.length, 0 ≤ Vec.ofList batch1 j ∧
+      Vec.ofList batch1 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤
+        Vec.ofList batch1 j ∧
+      Vec.ofList batch1 j ≤
+        Vec.ofList batch1 j + defaultScale.batchMassKg * Vec.ofList defaultScale.taus j :=
+  checkPlantBatch_nonempty (evaluatePlantBatch_verified_sound batch1_verified)
+
 end RobustFormulation.Phase5Regressions

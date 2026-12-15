@@ -275,3 +275,14 @@ import RobustFormulation.Phase5Regressions
 #print axioms RobustFormulation.Phase5Regressions.sheet1_cost_value
 #print axioms RobustFormulation.Phase5Regressions.sheet2_cost_value
 #print axioms RobustFormulation.Phase5Regressions.adversarial_exits_massbox
+-- Phase 5 audit remediation: scale and plant input validation
+#print axioms RobustFormulation.ofList_nonneg_of_all
+#print axioms RobustFormulation.checkPlantBatch_nonempty
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_negative_taus
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_negative_batch_mass
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_negative_masses
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_wrong_tau_length
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_negative_band
+#print axioms RobustFormulation.Phase5Regressions.plant_rejects_mass_sum_mismatch
+#print axioms RobustFormulation.Phase5Regressions.batch1_inputs_valid
+#print axioms RobustFormulation.Phase5Regressions.batch1_nonempty
