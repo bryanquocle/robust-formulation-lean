@@ -3,11 +3,16 @@
 -- ration with two-layer mycotoxin defense on the untouched SlabCore. Every depot commodity lot
 -- has five disjoint proximate fractions closed by a residual ash interval, plus four trace
 -- intervals (lysine g/kg, vitamin A µg RAE/kg, total aflatoxins ppb, DON ppb). Weights are free
--- kg per person-day. `Lbio` is the modeled baseline: Sphere Handbook 2018 (2,100 kcal, 10%
--- protein and 17% fat energy, 500 µg RAE), WHO/FAO/UNU 2007 lysine 1.8 g, NASEM 2001 vitamin A
--- UL 3,000 µg, WHO 2015 sugar 50 g, FDA CPG 555.400 per-lot aflatoxin 20 ppb (no blending down),
--- FDA 2010 per-lot DON 1 ppm, JECFA 2010 DON PMTDI 60 µg/day. COA intervals in
--- data/biosecurity_ration_stocks.csv are synthetic benchmark assumptions.
+-- kg per person-day. `Lbio` is the historical 500 µg RAE house profile (Sphere 2011 vitamin A;
+-- 2,100 kcal, 10% protein and 17% fat energy), WHO/FAO/UNU 2007 lysine 1.8 g, NASEM 2001
+-- vitamin A UL 3,000 µg, WHO 2015 sugar 50 g, FDA CPG 555.400 per-lot aflatoxin 20 ppb (no
+-- blending down), FDA 2010 per-lot DON 1 ppm, JECFA 2010 DON PMTDI 60 µg/day. `Lsphere` is the
+-- Sphere Handbook 2018 profile (Appendix 6: 550 µg RAE; Gate 3 `P8-01` Option C). Row 8 is a
+-- parent-DON-only budget (JECFA's group PMTDI also covers 3-Ac-DON and 15-Ac-DON); FDA's 1 ppm
+-- advisory applies to finished wheat products, and the screen on non-wheat stocks is project
+-- policy. Fiber is counted at 0 kcal/g: conservative for the energy floor only, anti-conservative
+-- for the protein and fat energy shares. COA intervals in data/biosecurity_ration_stocks.csv are
+-- synthetic benchmark assumptions.
 -- Trusted, not proved: supplier COA honesty and mycotoxin sampling variance, DIAAS / PDCAAS,
 -- cooking losses and water safety, modified DON and unmodeled toxins, preformed versus carotenoid
 -- vitamin A, a 60 kg reference adult, micronutrients beyond vitamin A, spoilage outside the COA
@@ -232,6 +237,11 @@ theorem scale_exact_domain :
     allLt 7 (fun j => decide (Vec.ofList defaultBioDepot.taus j ≤ Vec.ofList scaleCert.primal j))
       = true ∧ Vec.ofList scaleCert.primal 4 = 0 ∧ Vec.ofList scaleCert.primal 6 = 0 := by
   decide +kernel
+/-- Deployability (Gate 3 `P8-06`): the scale optimum is positive, at least `τ j` on every bin and
+    zero on closed bins, so `checkBioScaleDeployable_implies_depot` turns it into a depot sheet. -/
+theorem scale_deployable :
+    checkBioScaleDeployable Lbio baselineCaps stocks7 defaultBioDepot scaleCert = true := by
+  decide +kernel
 
 /-- Designated 1,000-person-day depot sheet on the 0.1 kg grid (kg): $0.453805
     per person-day. -/
@@ -276,8 +286,13 @@ theorem depot_margins :
     `60` µg PMTDI, a margin of `(1/100)` µg. Out-of-box sensitivity: wheat flour
     (280 ppb DON ceiling) weighed a further `1/28` kg ≈ 35.714 g above its box across the
     1,000 rations reaches exactly 60 µg (35 g still passes, 36 g fails; Phase8Regressions
-    `wheat_sensitivity`). Homogeneous mixing, scale calibration and scoop errors outside the box
-    are trusted, not modeled. -/
+    `wheat_sensitivity`). Four margins are thin (Gate 3 `P8-09`): DON `1/100` µg/day (`1/28` kg
+    wheat); protein energy share `1/10000` kcal/day (`1/8982` kg oil at the worst corner); the
+    cornmeal cap, `0` kg at `349 + 1 = 350` kg; and energy `703/5000` kcal/day. The theorem is
+    about the batch mean: dividing by 1,000 assumes homogeneous mixing and equal portions. Portions
+    that vary by ±0.1% keep the mean but can put an individual portion past the 60 µg DON corner.
+    Homogeneous mixing, equal division, scale calibration and scoop errors outside the box are
+    trusted, not modeled. -/
 theorem bio_depot_sound :
     ∀ m : Vec, (∀ j < stocks7.length,
         Vec.ofList bioDepotSheet j - defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j ≤
@@ -366,5 +381,148 @@ theorem caseD2a_rejected :
 theorem caseD2b_rejected :
     evaluateFrozenBioBenchmark (bioRationOf stocks7 (Vec.ofList caseD2b)) = .indeterminate := by
   decide +kernel
+
+/-! ## Frozen supply scenarios (Tier 3, Gate 3 `P8-05`): bound to `Lbio` and `stocks7` -/
+
+/-- A seven-amount ration (kg/person-day) over the frozen stocks `stocks7` with `Lbio`:
+    `.invalid` unless there are exactly seven amounts and `evaluateDesignatedBioScenario` accepts
+    the ration as valid with canonical roles and distinct trimmed names. -/
+def evaluateFrozenBioScenario (caps xs : List Rat) : Verdict :=
+  if xs.length = 7 then evaluateDesignatedBioScenario Lbio caps (bioRationOf stocks7 (Vec.ofList xs))
+  else .invalid
+
+/-- Baseline supply (`baselineCaps`). -/
+def evaluateFrozenBaselineRation (xs : List Rat) : Verdict := evaluateFrozenBioScenario baselineCaps xs
+/-- Shock S1 legume quarantine (`shockCaps`). -/
+def evaluateFrozenShockRation (xs : List Rat) : Verdict := evaluateFrozenBioScenario shockCaps xs
+/-- Rescue R1 microbial-protein countermeasure (`rescueCaps`). -/
+def evaluateFrozenRescueRation (xs : List Rat) : Verdict := evaluateFrozenBioScenario rescueCaps xs
+
+theorem evaluateFrozenBioScenario_verified_sound {caps xs : List Rat}
+    (h : evaluateFrozenBioScenario caps xs = .verified) :
+    xs.length = 7 ∧ BioSlabCompliant Lbio caps (bioRationOf stocks7 (Vec.ofList xs)) := by
+  unfold evaluateFrozenBioScenario at h
+  split at h
+  · exact ⟨by assumption,
+      (checkDesignatedBioScenario_sound (evaluateDesignatedBioScenario_verified_sound h)).2.2.2⟩
+  · cases h
+
+theorem frozen_baseline_verified : evaluateFrozenBaselineRation slabCert.primal = .verified := by
+  decide +kernel
+theorem frozen_shock_indeterminate : evaluateFrozenShockRation slabCert.primal = .indeterminate := by
+  decide +kernel
+theorem frozen_rescue_verified : evaluateFrozenRescueRation rescueCert.primal = .verified := by
+  decide +kernel
+theorem frozen_scenario_length_invalid :
+    evaluateFrozenBaselineRation (slabCert.primal ++ [0]) = .invalid := by
+  decide +kernel
+
+/-! ## Sphere Handbook 2018 (550 µg Vitamin A) profile (Option C) -/
+
+/-- Sphere Handbook 2018, Appendix 6 (p. 260): the historical profile with vitamin A
+    `≥ 550 µg RAE/person-day`. -/
+def Lsphere : BioLimits := sphere2018BioLimits
+
+/-- Sphere 2018 nominal optimum: $0.341188/person-day. -/
+def sphereNominalCert : PrimalDualCert := ⟨[(469/3900), (7/20), (87/2275), (557709931/13348881000), (0), (23296397/37080225000), (0)], [(0), (0), (104359891/889925400000), (12904891/88992540000), (0), (50018243/1112406750), (2933/36220000), (0), (0), (0), (0), (0), (1941785579/22248135000), (0), (0), (0), (0), (0)], (151816069207/444962700000), (151816069207/444962700000), 0⟩
+/-- Sphere 2018 independent-box optimum: $0.473598/person-day. -/
+def sphereBoxCert : PrimalDualCert := ⟨[(6308566253/124073851300), (7/20), (12874132173/88624179500), (10364926417/195906081000), (0), (12952421191/7836243240000), (0)], [(0), (0), (11954741/49629540520), (2909493/2481477026), (0), (0), (138190659/1240738513000), (0), (204064857/248147702600), (0), (0), (0), (3914174112/31018462825), (0), (0), (0), (0), (0)], (293805435141/620369256500), (293805435141/620369256500), 0⟩
+/-- Sphere 2018 `SlabBox 5` optimum: $0.453578/person-day. -/
+def sphereSlabCert : PrimalDualCert := ⟨[(6671394253/126262715300), (7/20), (84665798811/631313576500), (175432147043/3787881459000), (0), (281657139149/151515258360000), (0)], [(0), (0), (11954741/50505086120), (2856133/2525254306), (0), (0), (28124223/252525430600), (0), (228716937/252525430600), (0), (0), (0), (4546487571/31565678825), (0), (0), (0), (0), (0)], (71587451082/157828394125), (71587451082/157828394125), 0⟩
+/-- Sphere 2018 weighed continuous depot optimum: $0.458197/person-day. -/
+def sphereScaleCert : PrimalDualCert := ⟨[(322227408517/6313135765000), (349/1000), (4342540976029/31565678825000), (4491638712691/94697036475000), (0), (1752851870587/946970364750000), (0)], [(0), (0), (11954741/50505086120), (2856133/2525254306), (0), (0), (28124223/252525430600), (0), (228716937/252525430600), (0), (0), (0), (4546487571/31565678825), (0), (0), (0), (0), (0)], (11570648967967/25252543060000), (11570648967967/25252543060000), 0⟩
+/-- Sphere 2018 rescue min-cost optimum: $0.534093/person-day. -/
+def sphereRescueCert : PrimalDualCert := ⟨[(43/560), (7/20), (0), (2634019903/40557355500), (0), (16569483089/12978353760000), (84665798811/1892676590000)], [(0), (0), (1708241/5407647400), (207351/108152948), (0), (0), (301432431/2703823700000), (0), (2929960043/1514141272000), (0), (0), (0), (805692062379/3785353180000), (90903811081/151414127200), (0), (0), (0), (0)], (40434620271747/75707063600000), (40434620271747/75707063600000), 0⟩
+/-- Sphere 2018 rescue minimum airlift mass: 0.497812 kg/person-day. -/
+def sphereMassCert : PrimalDualCert := ⟨[(517573011/22297688950), (253095619/891907558), (0), (2/25), (1/20), (1482504957/1783815116000), (3/50)], [(0), (0), (2240163/7135260464), (50558/445953779), (0), (0), (1102219/356763023200), (0), (0), (0), (447119457/2229768895), (0), (0), (0), (30520586591/17838151160), (0), (0), (1937516691/7135260464)], (888004455877/1783815116000), (888004455877/1783815116000), 0⟩
+
+theorem sphere_nominal_optimal :
+    checkBioSlabOptimal Lsphere baselineCaps (nominalBioCommodities stocks7 nomsBio)
+      sphereNominalCert = true := by
+  decide +kernel
+theorem sphere_box_optimal : checkBioBoxOptimal Lsphere baselineCaps stocks7 sphereBoxCert = true := by
+  decide +kernel
+theorem sphere_slab_optimal :
+    checkBioSlabOptimal Lsphere baselineCaps stocks7 sphereSlabCert = true := by
+  decide +kernel
+theorem sphere_scale_optimal :
+    checkBioScaleOptimal Lsphere baselineCaps stocks7 defaultBioDepot sphereScaleCert = true := by
+  decide +kernel
+theorem sphere_scale_deployable :
+    checkBioScaleDeployable Lsphere baselineCaps stocks7 defaultBioDepot sphereScaleCert = true := by
+  decide +kernel
+theorem sphere_rescue_optimal :
+    checkBioSlabOptimal Lsphere rescueCaps stocks7 sphereRescueCert = true := by
+  decide +kernel
+theorem sphere_mass_optimal : checkBioMassOptimal Lsphere rescueCaps stocks7 sphereMassCert = true := by
+  decide +kernel
+
+theorem sphere_nominal_value : sphereNominalCert.primalObj = (151816069207/444962700000) := by decide +kernel
+theorem sphere_box_value : sphereBoxCert.primalObj = (293805435141/620369256500) := by decide +kernel
+theorem sphere_slab_value : sphereSlabCert.primalObj = (71587451082/157828394125) := by decide +kernel
+theorem sphere_scale_value : sphereScaleCert.primalObj = (11570648967967/25252543060000) := by decide +kernel
+theorem sphere_rescue_value : sphereRescueCert.primalObj = (40434620271747/75707063600000) := by decide +kernel
+theorem sphere_mass_value : sphereMassCert.primalObj = (888004455877/1783815116000) := by decide +kernel
+
+/-- Designated Sphere 2018 depot sheet on the 0.1 kg grid (kg): $0.459165
+    per person-day. -/
+def sphereDepotSheet : List Rat := [(51), (349), (1377/10), (237/5), (0), (19/10), (0)]
+
+theorem sphere_depot_designated_verified :
+    evaluateDesignatedSphere2018DepotBatch Lsphere baselineCaps stocks7 defaultBioDepot
+      sphereDepotSheet = .verified := by
+  decide +kernel
+theorem sphere_depot_cost :
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.costPerKg) 0 stocks7 j *
+      Vec.ofList sphereDepotSheet j) / 1000 = (91833/200000) := by
+  decide +kernel
+/-- Worst DON (`(11999/200)` µg), vitamin A (`(13942/25)` µg RAE) and energy
+    (`(1312528/625)` kcal) per person-day over the per-person weighing box. -/
+theorem sphere_depot_worst_case :
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.don.hi) 0 stocks7 j *
+      bioDepotHi defaultBioDepot sphereDepotSheet j) = (11999/200) ∧
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.vitA.lo) 0 stocks7 j *
+      bioDepotLo defaultBioDepot sphereDepotSheet j) = (13942/25) ∧
+    vsum 7 (fun j => bRowOfFrom (fun _ s => bKcalK.bSlabLower s) 0 stocks7 j *
+      bioDepotLo defaultBioDepot sphereDepotSheet j) = (1312528/625) := by
+  decide +kernel
+
+/-- Tier 3 Sphere 2018: any valid 0.1 kg-grid depot sheet over the frozen `stocks7`, with
+    `Lsphere`, `baselineCaps` and `defaultBioDepot`. -/
+def checkFrozenSphere2018DepotSheet (masses : List Rat) : Bool :=
+  decide (masses.length = 7) &&
+    checkDesignatedSphere2018DepotBatch Lsphere baselineCaps stocks7 defaultBioDepot masses
+
+/-- Verdict form of `checkFrozenSphere2018DepotSheet`. -/
+def evaluateFrozenSphere2018DepotSheet (masses : List Rat) : Verdict :=
+  evaluateDesignatedSphere2018DepotBatch Lsphere baselineCaps stocks7 defaultBioDepot masses
+
+theorem frozen_sphere_depot_verified :
+    evaluateFrozenSphere2018DepotSheet sphereDepotSheet = .verified := by
+  decide +kernel
+/-- The historical 500 µg sheet is not a Sphere 2018 sheet: its worst-case vitamin A is
+    `(25509/50) < 550` µg RAE (row 6). -/
+theorem frozen_sphere_rejects_historical_sheet :
+    evaluateFrozenSphere2018DepotSheet bioDepotSheet = .indeterminate := by
+  decide +kernel
+
+theorem checkFrozenSphere2018DepotSheet_sound {masses : List Rat}
+    (h : checkFrozenSphere2018DepotSheet masses = true) :
+    masses.length = 7 ∧ checkBioOnGrid 10 masses = true ∧
+    ∀ m : Vec, (∀ j < stocks7.length,
+        Vec.ofList masses j - defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + defaultBioDepot.batchPersons * Vec.ofList defaultBioDepot.taus j) →
+      BioSlabCompliant Lsphere baselineCaps
+        (bioRationOf stocks7 (fun j => m j / defaultBioDepot.batchPersons)) := by
+  simp only [checkFrozenSphere2018DepotSheet, Bool.and_eq_true, decide_eq_true_eq] at h
+  have s := checkDesignatedSphere2018DepotBatch_sound h.2
+  exact ⟨h.1, s.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2⟩
+
+theorem evaluateFrozenSphere2018DepotSheet_verified_sound {masses : List Rat}
+    (h : evaluateFrozenSphere2018DepotSheet masses = .verified) :
+    checkFrozenSphere2018DepotSheet masses = true := by
+  have hc := evaluateDesignatedSphere2018DepotBatch_verified_sound h
+  simp only [checkFrozenSphere2018DepotSheet, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨checkDesignatedSphere2018DepotBatch_length hc, hc⟩
 
 end RobustFormulation.Phase8Witnesses

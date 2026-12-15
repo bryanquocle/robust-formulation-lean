@@ -19,20 +19,47 @@ only `SlabCore` and `Checker` (for `Interval`, `Verdict`, the certificate checke
   toxin rows, `11 + j` the stock cap of position `j`; 18 rows for the seven-commodity depot).
 * Two-layer mycotoxin defense: a per-lot quarantine inside `checkBioCommodityValid`
   (`aflatoxin.hi ≤ 20 ppb`, `don.hi ≤ 1000 ppb`, which makes blending-down impossible,
-  `bioCompliant_avgAflatoxin_le`) and the aggregate JECFA DON exposure row 8.
+  `bioCompliant_avgAflatoxin_le`) and the aggregate parent-DON ration budget row 8.
+* Two limit profiles (Gate 3 `P8-01`, Option C): `defaultBioLimits` is the historical 500 µg /
+  Sphere 2011 house profile behind the frozen Phase 8 ledger (SPEC.md §11.4), and
+  `sphere2018BioLimits` is the Sphere Handbook 2018 Appendix 6 profile (550 µg RAE vitamin A)
+  with its own designated tiers (SPEC.md §11.5).
 * A 1,000-person-day depot batch (`BioDepotSpec`) with an exact non-negative mass box
   (`P τ j ≤ M j`), closed bins (`τ j = 0 → M j = 0`), 0.1 kg-grid sheets and three verification
   tiers: generic `evaluateBioDepotBatch`, designated `evaluateDesignatedBioDepotBatch` and the
   frozen `evaluateFrozenBioDepotSheet` in the generated Phase 8 witness module.
 
-**Trusted computing base (outside what is proved here; SPEC.md §11.2).** Supplier COA honesty and
-bulk-grain mycotoxin hot-spot sampling variance; DIAAS / PDCAAS protein digestibility; cooking
-nutrient losses and hydration-water safety; acetylated / modified DON (3-Ac-DON, 15-Ac-DON,
-DON-3-G) and toxins not modeled (fumonisins, ochratoxin A, T-2 / HT-2); preformed versus
-carotenoid vitamin A (all vitamin A is counted against the upper limit); body weight, age and
-pregnancy heterogeneity (a 60 kg reference adult); micronutrients beyond vitamin A (vitamin C,
-iron, folate, iodine, B vitamins); spoilage or mold growth outside the declared COA bounds; and
-depot scoop errors outside `± P τ j`.
+**Trusted computing base (outside what is proved here; SPEC.md §11.2, §11.5).** Supplier COA
+honesty and bulk-grain mycotoxin hot-spot sampling variance (FAO sampling review, ch. 5);
+DIAAS / PDCAAS protein digestibility (lysine is gross compositional lysine); cooking nutrient
+losses and hydration-water safety; acetylated / modified DON (3-Ac-DON, 15-Ac-DON, DON-3-G) and
+toxins not modeled (fumonisins, ochratoxin A, T-2 / HT-2); preformed versus carotenoid vitamin A
+(vitamin A is counted in µg RAE, an activity unit, not compound mass, and all of it is counted
+against the preformed-vitamin-A upper limit); body weight, age and pregnancy heterogeneity (a
+60 kg reference adult); micronutrients beyond vitamin A (vitamin C, iron, folate, iodine,
+B vitamins); water activity (`a_w`) and microbial shelf stability (only weighted-average bulk
+moisture is bounded); spoilage or mold growth outside the declared COA bounds; depot scoop errors
+outside `± P τ j`; and homogeneous mixing with equal division of a batch into individual portions.
+
+**Scope of the screens (Gate 3 `P8-02a`, `P8-03`, `P8-08`).** Fiber is counted at `0 kcal/g`.
+That is conservative only for the energy floor (row 2); it is anti-conservative for the minimum
+protein and fat energy shares (rows 3–4), because fermentable fiber (about 2 kcal/g, FAO Food and
+Nutrition Paper 77) raises total energy without adding protein or fat. `bKcalKWith`,
+`bProtShareKWith` and `bFatShareKWith` take the fiber energy factor as a parameter for
+sensitivity checks. Row 8 is a parent-DON-only ration budget (`≤ 60 µg/person-day`, a 60 kg
+reference adult with zero background diet); JECFA's 72nd meeting (2010) set a group PMTDI of
+`1 µg/kg bw/day` for DON plus 3-Ac-DON and 15-Ac-DON (DON-3-glucoside excluded), so equivalence
+with the group PMTDI needs external assays of the acetylated forms and of background exposure.
+FDA's `1 ppm` DON advisory applies to finished wheat products for human consumption; the
+`1,000 ppb` per-lot screen on non-wheat stocks is project screening policy. Layer-1 lot
+rejection is a conservative COA interval screen (in the spirit of 21 CFR 117.110(b), which
+forbids blending an adulterated lot with clean food whatever the final level); it is not a legal
+adulteration finding under 21 U.S.C. 342(a)(1), supplier authentication or a validation of
+representative bulk sampling.
+
+**Observations, not invariants (Gate 3 `P8-12`).** Trace components (`µg/kg`) totalling under
+0.03% of commodity mass is an observation on `data/biosecurity_ration_stocks.csv`, not a kernel
+invariant. `maxSugarKg` caps the `.sugarStaple` role only, not sugars inside other commodities.
 
 Names carry a `bio` / `Bio` / `b` prefix so the module coexists with the earlier categories.
 -/
@@ -94,28 +121,48 @@ structure BioLimits where
   maxLotDonPpb : Rat
   deriving Repr, DecidableEq
 
-/-- Modeled baseline limits per person-day (a 60 kg reference adult).
+/-- **Historical 500 µg / Sphere 2011 house profile** (per person-day, a 60 kg reference adult).
+    It is kept unchanged because the twelve frozen Phase 8 targets of SPEC.md §11.4 were
+    certified against it (Gate 3 `P8-01`, Option C). The current Sphere Handbook (2018),
+    Appendix 6 (PDF p. 260) sets `2,100 kcal`, `53 g` (`10%`) protein, `40 g` (`17%`) fat and
+    **`550 µg` RAE vitamin A**; that profile is `sphere2018BioLimits`. The `500 µg` value is the
+    older Sphere 2011 / WHO 2000 planning figure.
 
-    **Nutritional adequacy:** energy `≥ 2,100 kcal`, protein `≥ 10%` and fat `≥ 17%` of energy,
-    vitamin A `≥ 500 µg RAE` (Sphere Handbook 2018); lysine `≥ 30 mg/kg bw × 60 kg = 1.8 g`
-    (WHO/FAO/UNU 2007, TRS 935); vitamin A `≤ 3,000 µg RAE` (NASEM / IOM DRI 2001 tolerable upper
-    intake, applied conservatively to all vitamin A); refined sugar `≤ 50 g` (WHO 2015 free
-    sugars). **Food defense:** per-lot total aflatoxins `≤ 20 ppb` (FDA CPG Sec. 555.400,
-    21 U.S.C. 342(a)(1); a lot above it is adulterated and may not be blended down) and per-lot
-    DON `≤ 1,000 ppb` (FDA 2010 advisory); combined DON `≤ 1 µg/kg bw × 60 kg = 60 µg`
-    (JECFA 72nd meeting 2010 PMTDI). **Logistics:** ration mass in `[0.25, 0.65] kg`, average
-    moisture `≤ 12%`.
+    **Nutritional adequacy:** energy `≥ 2,100 kcal`, protein `≥ 10%` and fat `≥ 17%` of energy
+    (Sphere 2018 Appendix 6; its rounded `53 g` and `40 g` are `52.5 g` and `39.67 g` at
+    `2,100 kcal`), vitamin A `≥ 500 µg RAE` (historical); lysine `≥ 30 mg/kg bw × 60 kg = 1.8 g`
+    (WHO/FAO/UNU 2007, TRS 935, Table 23; gross compositional lysine, no DIAAS / PDCAAS
+    correction); vitamin A `≤ 3,000 µg RAE` (NASEM / IOM DRI 2001 tolerable upper intake, which
+    applies to preformed vitamin A; applied conservatively here to all vitamin A, counted in RAE,
+    an activity unit); refined sugar `≤ 50 g` on the `.sugarStaple` role only (WHO 2015 free
+    sugars). **Food defense:** per-lot total aflatoxins `≤ 20 ppb` (FDA CPG Sec. 555.400 action
+    level; 21 U.S.C. 342(a)(1) has no numeric threshold; 21 CFR 117.110(b) forbids blending an
+    adulterated lot down) and per-lot DON `≤ 1,000 ppb` (FDA 2010 advisory for finished wheat
+    products; project screening policy on non-wheat stocks); **parent-DON-only** ration budget
+    `≤ 60 µg` (`1 µg/kg bw × 60 kg`, zero background diet; JECFA 72nd meeting 2010 set a group
+    PMTDI for DON + 3-Ac-DON + 15-Ac-DON, so group equivalence needs external assays).
+    **Logistics:** ration mass in `[0.25, 0.65] kg`, weighted-average bulk moisture `≤ 12%`
+    (not a water-activity or shelf-life certification).
 
     **Excluded (outside the trusted base):** supplier COA honesty and mycotoxin sampling
     variance, protein digestibility (DIAAS / PDCAAS), cooking losses and water safety, modified
     DON and unmodeled toxins, preformed versus carotenoid vitamin A, body-weight / age /
-    pregnancy heterogeneity, micronutrients other than vitamin A, spoilage outside the COA
-    bounds, and depot scoop errors outside `± P τ j` (see the module header). -/
+    pregnancy heterogeneity, micronutrients other than vitamin A, water activity, spoilage
+    outside the COA bounds, and depot scoop errors outside `± P τ j` (see the module header). -/
 def defaultBioLimits : BioLimits :=
   { minRationKg := 1/4, maxRationKg := 13/20, minKcal := 2100, minProtShare := 1/10,
     minFatShare := 17/100, minLysineG := 9/5, minVitAUg := 500, maxVitAUg := 3000,
     maxDonUg := 60, maxMoisture := 3/25, maxSugarKg := 1/20, maxLotAflatoxinPpb := 20,
     maxLotDonPpb := 1000 }
+
+/-- **Sphere Handbook (2018) profile** (Gate 3 `P8-01`, Option C; SPEC.md §11.5): the historical
+    profile with the Appendix 6 (PDF p. 260) initial population-planning vitamin A requirement
+    `550 µg RAE/person-day`. Every other limit is unchanged. -/
+def sphere2018BioLimits : BioLimits := { defaultBioLimits with minVitAUg := 550 }
+
+theorem sphere2018BioLimits_values :
+    sphere2018BioLimits.minVitAUg = 550 ∧ defaultBioLimits.minVitAUg = 500 ∧
+    { sphere2018BioLimits with minVitAUg := 500 } = defaultBioLimits := ⟨rfl, rfl, rfl⟩
 
 /-- Peacetime depot stocks (kg per person-day; microbial protein not deployed). -/
 def baselineCaps : List Rat := [7/20, 7/20, 3/20, 2/25, 1/20, 1/100, 0]
@@ -254,15 +301,22 @@ theorem bBoxLower_le_eval (k : BioLinCoeff) {c : BioComp} {s : BioCommodity}
   rw [e] at h1
   simp only [BioLinCoeff.bBoxLower]; rw [k.eval_eq_vsum]; grind
 
-/-- Energy, kcal per kg (9 / 4 / 4 kcal per g; conservative 0 kcal/g on dry-staple fiber). -/
+/-- Energy, kcal per kg (9 / 4 / 4 kcal per g; fiber at 0 kcal/g). Counting fiber at 0 kcal/g is
+    conservative **only** for the minimum-energy row (row 2). It is **anti-conservative** for the
+    minimum protein and fat energy shares (rows 3–4): fermentable fiber (about 2 kcal/g =
+    2,000 kcal/kg, FAO Food and Nutrition Paper 77) raises total energy without adding protein
+    or fat, so a share computed against this `kcal` can overstate the true share (Gate 3
+    `P8-02a`; see `bKcalKWith`). -/
 def bKcalK : BioLinCoeff := ⟨9000, 4000, 4000, 0, 0⟩
 def bProteinK : BioLinCoeff := ⟨0, 1, 0, 0, 0⟩
 def bFatK : BioLinCoeff := ⟨1, 0, 0, 0, 0⟩
 def bMoistureK : BioLinCoeff := ⟨0, 0, 0, 0, 1⟩
-/-- `4000 · protein − p · kcal` (protein energy share `≥ p` cleared of the ratio). For
-    `p = 1/10` this is `100 · ⟨-9, 36, -4, 0, 0⟩` (SPEC.md §11.1). -/
+/-- `4000 · protein − p · kcal` (protein energy share `≥ p` cleared of the ratio, with fiber at
+    0 kcal/g, which is anti-conservative for this share; see `bKcalK`). For `p = 1/10` this is
+    `100 · ⟨-9, 36, -4, 0, 0⟩` (SPEC.md §11.1). -/
 def bProtShareK (p : Rat) : BioLinCoeff := ⟨-9000 * p, 4000 * (1 - p), -4000 * p, 0, 0⟩
-/-- `9000 · fat − f · kcal`. For `f = 17/100` this is `10 · ⟨747, -68, -68, 0, 0⟩`. -/
+/-- `9000 · fat − f · kcal` (fiber at 0 kcal/g, anti-conservative for this share; see `bKcalK`).
+    For `f = 17/100` this is `10 · ⟨747, -68, -68, 0, 0⟩`. -/
 def bFatShareK (f : Rat) : BioLinCoeff := ⟨9000 * (1 - f), -4000 * f, -4000 * f, 0, 0⟩
 
 theorem bProtShareK_eval (p : Rat) (c : BioComp) :
@@ -272,6 +326,43 @@ theorem bProtShareK_eval (p : Rat) (c : BioComp) :
 theorem bFatShareK_eval (f : Rat) (c : BioComp) :
     (bFatShareK f).eval c = 9000 * bFatK.eval c - f * bKcalK.eval c := by
   simp only [BioLinCoeff.eval, bFatShareK, bFatK, bKcalK]; grind
+
+/-! ### Fiber-energy sensitivity (Gate 3 `P8-02a`)
+
+The canonical rows keep `fibKcal = 0` (all twelve frozen targets are unchanged). The `With`
+functionals take the fiber energy factor `fibKcal` (kcal per kg of fiber, e.g. `2000` for the
+FAO Food and Nutrition Paper 77 convention of 2 kcal/g) so a lot can be checked under both
+conventions. A robust formulation over an uncertain factor in `[0, 2000]` is deferred
+(Track E, `P8-02b`). -/
+
+/-- Energy with fiber at `fibKcal` kcal per kg of fiber. -/
+def bKcalKWith (fibKcal : Rat) : BioLinCoeff := ⟨9000, 4000, 4000, fibKcal, 0⟩
+/-- `4000 · protein − p · kcal` with fiber at `fibKcal` kcal/kg. -/
+def bProtShareKWith (p fibKcal : Rat) : BioLinCoeff :=
+  ⟨-9000 * p, 4000 * (1 - p), -4000 * p, -fibKcal * p, 0⟩
+/-- `9000 · fat − f · kcal` with fiber at `fibKcal` kcal/kg. -/
+def bFatShareKWith (f fibKcal : Rat) : BioLinCoeff :=
+  ⟨9000 * (1 - f), -4000 * f, -4000 * f, -fibKcal * f, 0⟩
+
+theorem bKcalKWith_zero : bKcalKWith 0 = bKcalK := rfl
+
+theorem bProtShareKWith_zero (p : Rat) : bProtShareKWith p 0 = bProtShareK p := by
+  simp only [bProtShareKWith, bProtShareK, BioLinCoeff.mk.injEq]; grind
+
+theorem bFatShareKWith_zero (f : Rat) : bFatShareKWith f 0 = bFatShareK f := by
+  simp only [bFatShareKWith, bFatShareK, BioLinCoeff.mk.injEq]; grind
+
+theorem bKcalKWith_eval (fibKcal : Rat) (c : BioComp) :
+    (bKcalKWith fibKcal).eval c = bKcalK.eval c + fibKcal * c.fiber := by
+  simp only [BioLinCoeff.eval, bKcalKWith, bKcalK]; grind
+
+theorem bProtShareKWith_eval (p fibKcal : Rat) (c : BioComp) :
+    (bProtShareKWith p fibKcal).eval c = 4000 * bProteinK.eval c - p * (bKcalKWith fibKcal).eval c := by
+  simp only [BioLinCoeff.eval, bProtShareKWith, bProteinK, bKcalKWith]; grind
+
+theorem bFatShareKWith_eval (f fibKcal : Rat) (c : BioComp) :
+    (bFatShareKWith f fibKcal).eval c = 9000 * bFatK.eval c - f * (bKcalKWith fibKcal).eval c := by
+  simp only [BioLinCoeff.eval, bFatShareKWith, bFatK, bKcalKWith]; grind
 
 /-! ## Ration sums and realizations -/
 
@@ -440,8 +531,10 @@ theorem bTrSum_le_const {f : BioCommodity → Interval} {C : Rat} :
 
 /-- Name with leading and trailing ASCII `Char.isWhitespace` (space, tab, CR, LF) removed, as a
     character list (kernel-reducible, the Phase 6/7 boundary). Full Unicode hygiene (control and
-    format characters, invisible names, NFC duplicates) is enforced at CSV ingestion in
-    `python/solve_and_emit.py`, not here. -/
+    format characters, invisible names, names made only of combining marks or variation
+    selectors such as U+FE0F, NFC duplicates) is enforced at CSV ingestion in
+    `python/solve_and_emit.py`, not here (Gate 3 `P8-11`): a name like `"️"` is non-blank
+    to this trim, so runtime callers that bypass the CSV must supply clean names. -/
 def bioTrimName (n : String) : List Char :=
   ((n.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
 
@@ -451,7 +544,14 @@ def bioNonnegIv (iv : Interval) : Bool := decide (0 ≤ iv.lo) && decide (iv.lo 
 /-- Lot validity and **Layer-1 quarantine**: non-blank trimmed name, non-negative cost, six unit
     proximate / residual intervals, four non-negative trace intervals, the lysine containment
     `lysine.hi ≤ 1000 · protein.lo`, per-lot aflatoxin `≤ maxLotAflatoxinPpb` and DON
-    `≤ maxLotDonPpb` (an adulterated lot is rejected before any blending), and a non-empty slab. -/
+    `≤ maxLotDonPpb` (an adulterated lot is rejected before any blending, as 21 CFR 117.110(b)
+    requires), and a non-empty slab.
+
+    The quarantine is a conservative screen on the declared COA interval ceilings: it is not a
+    legal adulteration finding (21 U.S.C. 342(a)(1); FDA CPG Sec. 555.400 is an action level),
+    it does not authenticate the supplier or the COA, and it does not validate that the COA came
+    from a representative bulk sample (mycotoxin hot spots dominate analytical error, FAO
+    sampling review ch. 5). -/
 def checkBioCommodityValid (lim : BioLimits) (s : BioCommodity) : Bool :=
   !(bioTrimName s.name).isEmpty && decide (0 ≤ s.costPerKg) &&
   checkUnitInterval s.fat && checkUnitInterval s.protein && checkUnitInterval s.availCarb &&
@@ -477,7 +577,10 @@ theorem bioLysine_le_protein {lim : BioLimits} {s : BioCommodity} {c : BioComp} 
   have h2 := hc.2.1.1
   exact slab_div_le_of_le_mul (by decide) (by grind [hl.2])
 
-/-- Ration mass band, shares in `[0, 1]`, ordered vitamin A band, non-negative thresholds. -/
+/-- Ration mass band, shares in `[0, 1]`, ordered vitamin A band, non-negative thresholds.
+    `0 ≤ minKcal` (not `0 < minKcal`) is kept so cleared custom profiles stay valid; with
+    `minKcal = 0` the cleared energy-share rows can be vacuous (Gate 3 `P8-07`; see
+    `bioCompliant_protShare_ge`). -/
 def checkBioLimitsValid (lim : BioLimits) : Bool :=
   decide (0 < lim.minRationKg) && decide (lim.minRationKg ≤ lim.maxRationKg) &&
   decide (0 ≤ lim.minKcal) && decide (0 ≤ lim.minProtShare) && decide (lim.minProtShare ≤ 1) &&
@@ -532,7 +635,20 @@ theorem checkBioRationValid_nonempty {lim : BioLimits} {caps : List Rat} {b : Bi
 /-- Ration compliance of `b` (kg per person-day) realized by proximate lots `r` and trace
     concentrations `lys` (g/kg), `vitA` (µg/kg), `afl`, `don` (ppb): every lot passes the Layer-1
     quarantine, stock caps hold, and energy, protein / fat energy shares, lysine, vitamin A
-    band, aggregate DON exposure (Layer 2), average moisture (cleared form) and sugar hold. -/
+    band, aggregate parent-DON exposure (Layer 2), average moisture (cleared form) and sugar hold.
+
+    **Premise (Gate 3 `P8-10`).** The trace realizations are conjuncts, but the proximate lots
+    `r` are **not** checked against the COA slab here: this standalone predicate assumes
+    `RealizesBio b r` (or `RealizesBioBox b r`) externally. The end-to-end statements
+    `BioSlabCompliant` / `BioBoxCompliant` quantify over every `r` with `RealizesBio` /
+    `RealizesBioBox`, and `BioSlabLotCompliant` / `BioBoxLotCompliant` bundle the realization
+    with this predicate (`bioSlabCompliant_iff_lot`, `bioBoxCompliant_iff_lot`).
+
+    **Share semantics (Gate 3 `P8-07`).** The shares are stated in cleared form
+    (`p · kcal ≤ 4000 · protein`, `f · kcal ≤ 9000 · fat`). They are true percentage ratios
+    only when `0 < bRealSum bKcalK b r` (`bioCompliant_protShare_ge`, `bioCompliant_fatShare_ge`),
+    which holds automatically when `0 < lim.minKcal`; a custom profile with `minKcal = 0` can make
+    them vacuous. -/
 def BioCompliant (lim : BioLimits) (caps : List Rat) (b : BioRation) (r : List BioComp)
     (lys vitA afl don : List Rat) : Prop :=
   BioWeightsNonneg b ∧ (∀ l ∈ b, checkBioCommodityValid lim l.1 = true) ∧
@@ -579,6 +695,75 @@ theorem bioCompliant_avgMoisture_le {lim : BioLimits} {caps : List Rat} {b : Bio
     (h : BioCompliant lim caps b r lys vitA afl don) (hpos : 0 < bWeightSum b) :
     bRealSum bMoistureK b r / bWeightSum b ≤ lim.maxMoisture :=
   slab_div_le_of_le_mul hpos h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+
+/-! ### Realized-lot compliance (Gate 3 `P8-10`) and ratio-form shares (Gate 3 `P8-07`) -/
+
+/-- Residual-closed realized-lot compliance: the lots `r` lie in their COA slabs **and** the
+    ration complies with them. -/
+def BioSlabLotCompliant (lim : BioLimits) (caps : List Rat) (b : BioRation) (r : List BioComp)
+    (lys vitA afl don : List Rat) : Prop :=
+  RealizesBio b r ∧ BioCompliant lim caps b r lys vitA afl don
+
+/-- Box realized-lot compliance (residual closure ignored). -/
+def BioBoxLotCompliant (lim : BioLimits) (caps : List Rat) (b : BioRation) (r : List BioComp)
+    (lys vitA afl don : List Rat) : Prop :=
+  RealizesBioBox b r ∧ BioCompliant lim caps b r lys vitA afl don
+
+/-- End-to-end slab compliance is exactly realized-lot compliance for every admissible lot. -/
+theorem bioSlabCompliant_iff_lot (lim : BioLimits) (caps : List Rat) (b : BioRation) :
+    BioSlabCompliant lim caps b ↔
+      ∀ r lys vitA afl don, RealizesBio b r → RealizesTr (·.lysine) b lys →
+        RealizesTr (·.vitA) b vitA → RealizesTr (·.aflatoxin) b afl → RealizesTr (·.don) b don →
+        BioSlabLotCompliant lim caps b r lys vitA afl don :=
+  ⟨fun h r lys vitA afl don hr hl hv ha hd => ⟨hr, h r lys vitA afl don hr hl hv ha hd⟩,
+   fun h r lys vitA afl don hr hl hv ha hd => (h r lys vitA afl don hr hl hv ha hd).2⟩
+
+/-- End-to-end box compliance is exactly realized-lot box compliance for every admissible lot. -/
+theorem bioBoxCompliant_iff_lot (lim : BioLimits) (caps : List Rat) (b : BioRation) :
+    BioBoxCompliant lim caps b ↔
+      ∀ r lys vitA afl don, RealizesBioBox b r → RealizesTr (·.lysine) b lys →
+        RealizesTr (·.vitA) b vitA → RealizesTr (·.aflatoxin) b afl → RealizesTr (·.don) b don →
+        BioBoxLotCompliant lim caps b r lys vitA afl don :=
+  ⟨fun h r lys vitA afl don hr hl hv ha hd => ⟨hr, h r lys vitA afl don hr hl hv ha hd⟩,
+   fun h r lys vitA afl don hr hl hv ha hd => (h r lys vitA afl don hr hl hv ha hd).2⟩
+
+/-- **Protein energy share as a ratio.** With positive total energy, a compliant ration's
+    protein energy share `4000 · protein / kcal` is at least `minProtShare`. -/
+theorem bioCompliant_protShare_ge {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    {r : List BioComp} {lys vitA afl don : List Rat}
+    (h : BioCompliant lim caps b r lys vitA afl don) (hpos : 0 < bRealSum bKcalK b r) :
+    lim.minProtShare ≤ (4000 * bRealSum bProteinK b r) / bRealSum bKcalK b r := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hp, _⟩ := h
+  exact slab_le_div_of_mul_le hpos hp
+
+/-- **Fat energy share as a ratio.** With positive total energy, a compliant ration's fat
+    energy share `9000 · fat / kcal` is at least `minFatShare`. -/
+theorem bioCompliant_fatShare_ge {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    {r : List BioComp} {lys vitA afl don : List Rat}
+    (h : BioCompliant lim caps b r lys vitA afl don) (hpos : 0 < bRealSum bKcalK b r) :
+    lim.minFatShare ≤ (9000 * bRealSum bFatK b r) / bRealSum bKcalK b r := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hf, _⟩ := h
+  exact slab_le_div_of_mul_le hpos hf
+
+/-- A compliant ration under a profile with `0 < minKcal` has positive total energy. -/
+theorem bioCompliant_kcal_pos {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    {r : List BioComp} {lys vitA afl don : List Rat}
+    (h : BioCompliant lim caps b r lys vitA afl don) (hk : 0 < lim.minKcal) :
+    0 < bRealSum bKcalK b r := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, hkc, _⟩ := h
+  grind
+
+theorem bioCompliant_protShare_ge_of_minKcal {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    {r : List BioComp} {lys vitA afl don : List Rat}
+    (h : BioCompliant lim caps b r lys vitA afl don) (hk : 0 < lim.minKcal) :
+    lim.minProtShare ≤ (4000 * bRealSum bProteinK b r) / bRealSum bKcalK b r :=
+  bioCompliant_protShare_ge h (bioCompliant_kcal_pos h hk)
+
+theorem bioCompliant_fatShare_ge_of_minKcal {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    {r : List BioComp} {lys vitA afl don : List Rat}
+    (h : BioCompliant lim caps b r lys vitA afl don) (hk : 0 < lim.minKcal) :
+    lim.minFatShare ≤ (9000 * bRealSum bFatK b r) / bRealSum bKcalK b r :=
+  bioCompliant_fatShare_ge h (bioCompliant_kcal_pos h hk)
 
 /-! ## The canonical rows (`11 + n`; 18 for seven commodities) -/
 
@@ -1541,6 +1726,223 @@ theorem evaluateDesignatedBioDepotBatch_verified_sound {lim : BioLimits} {caps :
     (h : evaluateDesignatedBioDepotBatch lim caps ss depot masses = .verified) :
     checkDesignatedBioDepotBatch lim caps ss depot masses = true := by
   unfold evaluateDesignatedBioDepotBatch at h
+  split at h
+  · cases h
+  · split at h
+    · assumption
+    · cases h
+
+/-! ## Sphere Handbook 2018 designated depot sheet (Tier 2; Gate 3 `P8-01`, Option C)
+
+The same Tier 2 contract as `checkDesignatedBioDepotBatch`, bound to `sphere2018BioLimits`
+(550 µg RAE vitamin A) instead of the historical `defaultBioLimits`. -/
+
+def isDesignatedSphere2018Limits (lim : BioLimits) : Bool := decide (lim = sphere2018BioLimits)
+
+theorem isDesignatedSphere2018Limits_sound {lim : BioLimits}
+    (h : isDesignatedSphere2018Limits lim = true) : lim = sphere2018BioLimits := of_decide_eq_true h
+
+/-- Designated Sphere 2018 depot sheet: `sphere2018BioLimits`, `baselineCaps`, `defaultBioDepot`,
+    the canonical role order, distinct non-blank trimmed names, the 0.1 kg grid and
+    `checkBioDepotBatch`. -/
+def checkDesignatedSphere2018DepotBatch (lim : BioLimits) (caps : List Rat)
+    (ss : List BioCommodity) (depot : BioDepotSpec) (masses : List Rat) : Bool :=
+  isDesignatedSphere2018Limits lim && isDesignatedBioCaps caps && isDesignatedBioDepot depot &&
+  isCanonicalBioRoles ss && checkBioNamesTrimmedDistinct ss && checkBioOnGrid 10 masses &&
+  checkBioDepotBatch lim caps ss depot masses
+
+/-- `.invalid` whenever an input or any designation precondition fails. -/
+def evaluateDesignatedSphere2018DepotBatch (lim : BioLimits) (caps : List Rat)
+    (ss : List BioCommodity) (depot : BioDepotSpec) (masses : List Rat) : Verdict :=
+  if !checkBioDepotInputsValid lim caps ss depot masses || !isDesignatedSphere2018Limits lim ||
+      !isDesignatedBioCaps caps || !isDesignatedBioDepot depot || !isCanonicalBioRoles ss ||
+      !checkBioNamesTrimmedDistinct ss || !checkBioOnGrid 10 masses then .invalid
+  else if checkDesignatedSphere2018DepotBatch lim caps ss depot masses then .verified
+  else .indeterminate
+
+theorem evaluateDesignatedSphere2018DepotBatch_length {lim : BioLimits} {caps : List Rat}
+    {ss : List BioCommodity} {depot : BioDepotSpec} {masses : List Rat}
+    (hlen : masses.length ≠ ss.length) :
+    evaluateDesignatedSphere2018DepotBatch lim caps ss depot masses = .invalid := by
+  unfold evaluateDesignatedSphere2018DepotBatch; simp [checkBioDepotInputsValid, hlen]
+
+theorem checkDesignatedSphere2018DepotBatch_sound {lim : BioLimits} {caps : List Rat}
+    {ss : List BioCommodity} {depot : BioDepotSpec} {masses : List Rat}
+    (h : checkDesignatedSphere2018DepotBatch lim caps ss depot masses = true) :
+    lim = sphere2018BioLimits ∧ caps = baselineCaps ∧ depot = defaultBioDepot ∧
+    isCanonicalBioRoles ss = true ∧ ss.length = 7 ∧ checkBioNamesTrimmedDistinct ss = true ∧
+    checkBioOnGrid 10 masses = true ∧
+    ∀ m : Vec, (∀ j < ss.length,
+        Vec.ofList masses j - depot.batchPersons * Vec.ofList depot.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + depot.batchPersons * Vec.ofList depot.taus j) →
+      BioSlabCompliant lim caps (bioRationOf ss (fun j => m j / depot.batchPersons)) := by
+  simp only [checkDesignatedSphere2018DepotBatch, Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨hl, hc⟩, hd⟩, hr⟩, hn⟩, hg⟩, hb⟩ := h
+  exact ⟨isDesignatedSphere2018Limits_sound hl, isDesignatedBioCaps_sound hc,
+    isDesignatedBioDepot_sound hd, hr, isCanonicalBioRoles_length hr, hn, hg,
+    checkBioDepotBatch_sound hb⟩
+
+theorem checkDesignatedSphere2018DepotBatch_length {lim : BioLimits} {caps : List Rat}
+    {ss : List BioCommodity} {depot : BioDepotSpec} {masses : List Rat}
+    (h : checkDesignatedSphere2018DepotBatch lim caps ss depot masses = true) :
+    masses.length = ss.length := by
+  simp only [checkDesignatedSphere2018DepotBatch, checkBioDepotBatch, checkBioDepotInputsValid,
+    Bool.and_eq_true, beq_iff_eq] at h
+  exact h.2.1.1.1.1.1
+
+theorem evaluateDesignatedSphere2018DepotBatch_verified_sound {lim : BioLimits}
+    {caps : List Rat} {ss : List BioCommodity} {depot : BioDepotSpec} {masses : List Rat}
+    (h : evaluateDesignatedSphere2018DepotBatch lim caps ss depot masses = .verified) :
+    checkDesignatedSphere2018DepotBatch lim caps ss depot masses = true := by
+  unfold evaluateDesignatedSphere2018DepotBatch at h
+  split at h
+  · cases h
+  · split at h
+    · assumption
+    · cases h
+
+/-! ## Deployable scale optimum (Gate 3 `P8-06`)
+
+`checkBioScaleOptimal` certifies the continuous weighed optimum, whose closed-position cap rows
+may force `x j = 0` while `τ j > 0` (an empty physical weighing set). `checkBioScaleDeployable`
+adds the exact-domain conditions, and `checkBioScaleDeployable_implies_depot` turns a deployable
+optimum into a passing depot sheet `P · x`. `buildBioScaleLP`, `bioScaleRhs` and
+`checkBioScaleOptimal` are unchanged. -/
+
+/-- `allLt n p` from a pointwise proof. -/
+theorem bio_allLt_of {n : Nat} {p : Nat → Bool} (h : ∀ i < n, p i = true) : allLt n p = true := by
+  simp only [allLt, List.all_eq_true, List.mem_range]; exact h
+
+/-- Scale optimum that is deployable: optimal, positive total mass, `τ j ≤ x j` on every
+    position, and `x j = 0` on every closed (`τ j = 0`) position. -/
+def checkBioScaleDeployable (lim : BioLimits) (caps : List Rat) (ss : List BioCommodity)
+    (depot : BioDepotSpec) (cert : PrimalDualCert) : Bool :=
+  checkBioScaleOptimal lim caps ss depot cert &&
+    decide (0 < vsum ss.length (Vec.ofList cert.primal)) &&
+    allLt ss.length (fun j => decide (Vec.ofList depot.taus j ≤ Vec.ofList cert.primal j) &&
+      (decide (Vec.ofList depot.taus j ≠ 0) || decide (Vec.ofList cert.primal j = 0)))
+
+/-- The depot sheet `P · x` (kg per batch) of a scale target, one mass per stock. -/
+def bioScaleSheet (depot : BioDepotSpec) (n : Nat) (cert : PrimalDualCert) : List Rat :=
+  (List.range n).map (fun j => depot.batchPersons * Vec.ofList cert.primal j)
+
+theorem bioScaleSheet_length (depot : BioDepotSpec) (n : Nat) (cert : PrimalDualCert) :
+    (bioScaleSheet depot n cert).length = n := by
+  simp [bioScaleSheet]
+
+theorem bioScaleSheet_get {depot : BioDepotSpec} {n j : Nat} {cert : PrimalDualCert}
+    (hj : j < n) :
+    Vec.ofList (bioScaleSheet depot n cert) j = depot.batchPersons * Vec.ofList cert.primal j := by
+  simp [bioScaleSheet, Vec.ofList, hj]
+
+theorem bio_mul_div_cancel {P x : Rat} (hP : 0 < P) : P * x / P = x := by
+  have hc : P * P⁻¹ = 1 := Rat.mul_inv_cancel _ (by grind)
+  rw [Rat.div_def]; grind
+
+/-- **Deployability bridge.** A deployable scale optimum gives a depot sheet `P · x` that passes
+    `checkBioDepotBatch`, so every physical weighing within `± P τ j` of `P · x j` is
+    slab-compliant for each of the `P` rations. -/
+theorem checkBioScaleDeployable_implies_depot {lim : BioLimits} {caps : List Rat}
+    {ss : List BioCommodity} {depot : BioDepotSpec} {cert : PrimalDualCert}
+    (h : checkBioScaleDeployable lim caps ss depot cert = true) :
+    checkBioDepotBatch lim caps ss depot (bioScaleSheet depot ss.length cert) = true ∧
+    ∀ m : Vec, (∀ j < ss.length,
+        depot.batchPersons * Vec.ofList cert.primal j -
+            depot.batchPersons * Vec.ofList depot.taus j ≤ m j ∧
+        m j ≤ depot.batchPersons * Vec.ofList cert.primal j +
+            depot.batchPersons * Vec.ofList depot.taus j) →
+      BioSlabCompliant lim caps (bioRationOf ss (fun j => m j / depot.batchPersons)) := by
+  simp only [checkBioScaleDeployable, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hopt, hsum⟩, hdom⟩ := h
+  simp only [checkBioScaleOptimal, Bool.and_eq_true] at hopt
+  obtain ⟨⟨hs, hd⟩, hpd⟩ := hopt
+  have hd' := hd
+  simp only [checkBioDepotValid, Bool.and_eq_true, decide_eq_true_eq] at hd'
+  have hP : 0 < depot.batchPersons := hd'.1.1
+  have hp := checkPrimalDual_sound hpd
+  have hx : ∀ j < ss.length,
+      Vec.ofList (bioScaleSheet depot ss.length cert) j / depot.batchPersons =
+        Vec.ofList cert.primal j := fun j hj => by
+    rw [bioScaleSheet_get hj]; exact bio_mul_div_cancel hP
+  have hbox : checkBioMassBox ss depot (bioScaleSheet depot ss.length cert) = true := by
+    unfold checkBioMassBox
+    apply bio_allLt_of
+    intro j hj
+    have hdj := allLt_sound hdom j hj
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hdj ⊢
+    rw [bioScaleSheet_get hj]
+    refine ⟨Rat.mul_le_mul_of_nonneg_left hdj.1 (Rat.le_of_lt hP), ?_⟩
+    rcases hdj.2 with h0 | h0
+    · exact Or.inl h0
+    · right; rw [h0]; grind
+  have hpos : 0 < vsum ss.length (Vec.ofList (bioScaleSheet depot ss.length cert)) := by
+    have e : vsum ss.length (Vec.ofList (bioScaleSheet depot ss.length cert)) =
+        depot.batchPersons * vsum ss.length (Vec.ofList cert.primal) := by
+      rw [← vsum_smul]; exact vsum_congr (fun j hj => bioScaleSheet_get hj)
+    rw [e]; exact Rat.mul_pos hP hsum
+  have hrows : checkBioDepotRows lim caps ss depot (bioScaleSheet depot ss.length cert) = true := by
+    unfold checkBioDepotRows
+    apply bio_allLt_of
+    intro i hi
+    simp only [decide_eq_true_eq]
+    have r := hp.2.1 i hi
+    simp only [buildBioScaleLP, mulVec] at r
+    rw [bioDot_eq_vsum] at r
+    have hge := bioScaleRhs_ge lim caps ss depot.taus i
+    have e : vsum ss.length (fun j => lowerTerm (bRowOfFrom (bioRow lim caps i).1 0 ss j)
+          (bioDepotLo depot (bioScaleSheet depot ss.length cert) j)
+          (bioDepotHi depot (bioScaleSheet depot ss.length cert) j)) =
+        vsum ss.length (fun j => bRowOfFrom (bioRow lim caps i).1 0 ss j * Vec.ofList cert.primal j) -
+          bioScaleShift lim caps ss depot.taus i := by
+      unfold bioScaleShift
+      rw [← vsum_sub]
+      apply vsum_congr
+      intro j hj
+      simp only [bioDepotLo, bioDepotHi]
+      rw [hx j hj]
+      exact lowerTerm_sym _ _ _
+    rw [e]; grind
+  have hb : checkBioDepotBatch lim caps ss depot (bioScaleSheet depot ss.length cert) = true := by
+    simp only [checkBioDepotBatch, checkBioDepotInputsValid, Bool.and_eq_true, beq_iff_eq,
+      decide_eq_true_eq]
+    exact ⟨⟨⟨⟨⟨bioScaleSheet_length depot ss.length cert, hs⟩, hd⟩, hbox⟩, hpos⟩, hrows⟩
+  refine ⟨hb, fun m hm => checkBioDepotBatch_sound hb m (fun j hj => ?_)⟩
+  rw [bioScaleSheet_get hj]; exact hm j hj
+
+/-! ## Designated supply scenario (Tier 2; Gate 3 `P8-05`)
+
+The generic `evaluateBio` binds caps by position only, so a duplicated or permuted commodity
+list can borrow another commodity's stock cap. The designated scenario check requires the
+canonical seven-role order and distinct non-blank trimmed names, which ties each cap position to
+its commodity role. Limits and caps stay caller-supplied here; the frozen wrappers in the
+generated Phase 8 witness module bind `Lbio`, `stocks7` and the named scenario caps. -/
+
+def checkDesignatedBioScenario (lim : BioLimits) (caps : List Rat) (b : BioRation) : Bool :=
+  checkBioRationValid lim caps b && isCanonicalBioRoles (b.map (·.1)) &&
+    checkBioNamesTrimmedDistinct (b.map (·.1)) && checkBioSlabRobust lim caps b
+
+/-- `.invalid` when the ration is invalid, the roles are not canonical or the trimmed names are
+    blank or repeated. -/
+def evaluateDesignatedBioScenario (lim : BioLimits) (caps : List Rat) (b : BioRation) : Verdict :=
+  if !checkBioRationValid lim caps b || !isCanonicalBioRoles (b.map (·.1)) ||
+      !checkBioNamesTrimmedDistinct (b.map (·.1)) then .invalid
+  else if checkDesignatedBioScenario lim caps b then .verified
+  else .indeterminate
+
+theorem checkDesignatedBioScenario_sound {lim : BioLimits} {caps : List Rat} {b : BioRation}
+    (h : checkDesignatedBioScenario lim caps b = true) :
+    isCanonicalBioRoles (b.map (·.1)) = true ∧ b.length = 7 ∧
+    checkBioNamesTrimmedDistinct (b.map (·.1)) = true ∧ BioSlabCompliant lim caps b := by
+  simp only [checkDesignatedBioScenario, Bool.and_eq_true] at h
+  obtain ⟨⟨⟨_, hr⟩, hn⟩, hs⟩ := h
+  refine ⟨hr, ?_, hn, checkBioSlabRobust_sound hs⟩
+  have := isCanonicalBioRoles_length hr
+  simpa using this
+
+theorem evaluateDesignatedBioScenario_verified_sound {lim : BioLimits} {caps : List Rat}
+    {b : BioRation} (h : evaluateDesignatedBioScenario lim caps b = .verified) :
+    checkDesignatedBioScenario lim caps b = true := by
+  unfold evaluateDesignatedBioScenario at h
   split at h
   · cases h
   · split at h

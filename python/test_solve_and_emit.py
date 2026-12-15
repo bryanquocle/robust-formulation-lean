@@ -1822,5 +1822,212 @@ class Phase8Pipeline(unittest.TestCase):
             se.LEAN_TEMPLATE_P8 = broken
 
 
+# ---------------------------------------------------------------------------
+# Phase 8 Gate 3 remediation (Tracks A–D; Phase8-Claude-Remediation.md)
+# ---------------------------------------------------------------------------
+
+class Phase8Gate3(unittest.TestCase):
+    """Materialize-once inputs (P8-04 / P8-G01), Sphere 2018 mirrors (P8-01), scenario wrappers
+    (P8-05), fiber functionals (P8-02a) and combining-mark names (P8-11). No solver needed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = tuple(se.load_bio_stocks(BIO_CSV))
+        cls.L = se.DEFAULT_BIO_LIMITS
+        cls.C = tuple(se.BASELINE_CAPS)
+        cls.B = tuple(se.BIO_DEPOT_SHEET)
+        cls.unit = [F(1, 10)] * 7
+
+    @staticmethod
+    def forms(seq):
+        """The same sequence as a list, a tuple, a single-use iterator and a generator."""
+        return (lambda: list(seq), lambda: tuple(seq), lambda: iter(list(seq)),
+                lambda: (v for v in list(seq)))
+
+    def test_lp_builders_accept_any_iterable(self):
+        L, C, S = self.L, self.C, self.S
+        for box, mass in ((False, False), (True, False), (False, True)):
+            ref = se.build_bio_lp(L, list(C), list(S), box=box, mass=mass)
+            self.assertEqual(ref.b[11:], [-c for c in C])
+            for mk_c in self.forms(C):
+                for mk_s in self.forms(S):
+                    self.assertEqual(se.build_bio_lp(L, mk_c(), mk_s(), box=box, mass=mass), ref)
+        ref = se.build_bio_scale_lp(L, list(C), list(S), DEPOT)
+        for mk_c in self.forms(C):
+            for mk_s in self.forms(S):
+                self.assertEqual(se.build_bio_scale_lp(L, mk_c(), mk_s(), DEPOT), ref)
+
+    def test_tiers_accept_any_iterable(self):
+        L, C, S, B = self.L, self.C, self.S, self.B
+        for mk_c in self.forms(C):
+            for mk_s in self.forms(S):
+                for mk_b in self.forms(B):
+                    self.assertTrue(se.check_bio_depot_batch(L, mk_c(), mk_s(), DEPOT, mk_b()))
+                    self.assertTrue(se.check_designated_bio_depot_batch(L, mk_c(), mk_s(), DEPOT,
+                                                                        mk_b()))
+                    self.assertEqual(se.bio_depot_failures(L, mk_c(), mk_s(), DEPOT, mk_b()), [])
+                    self.assertTrue(se.bio_depot_inputs_valid(L, mk_c(), mk_s(), DEPOT, mk_b()))
+        for mk_s in self.forms(S):
+            for mk_b in self.forms(B):
+                self.assertTrue(se.check_frozen_bio_depot_sheet(mk_s(), mk_b()))
+        for mk_s in self.forms(S):
+            self.assertTrue(se.bio_stocks_valid(L, iter(list(C)), mk_s()))
+            self.assertTrue(se.bio_duplicates_consistent(mk_s()))
+            self.assertTrue(se.bio_names_trimmed_distinct(mk_s()))
+            self.assertTrue(se.bio_depot_valid(mk_s(), DEPOT))
+            se.require_bio_stocks(L, iter(list(C)), mk_s())
+        xs = [F(51, 1000), F(349, 1000), F(688, 5000), F(95, 2000), F(0), F(8, 5000), F(0)]
+        ref = se.evaluate_bio(L, list(C), list(S), xs)
+        self.assertEqual(ref, "verified")
+        for mk_c in self.forms(C):
+            for mk_s in self.forms(S):
+                for mk_x in self.forms(xs):
+                    self.assertEqual(se.evaluate_bio(L, mk_c(), mk_s(), mk_x()), ref)
+                    self.assertEqual(se.bio_failed_rows(L, mk_c(), mk_s(), mk_x()), [])
+
+    def test_no_zero_padding_or_length_bypass(self):
+        L, C, S = self.L, list(self.C), list(self.S)
+        with self.assertRaises(ValueError):
+            se.bio_rows(L, C[:3], S)
+        with self.assertRaises(ValueError):
+            se.bio_rows(L, C + [F(1)], S)
+        with self.assertRaises(ValueError):
+            se.bio_failed_rows(L, C, S, self.unit + [1])
+        with self.assertRaises(ValueError):
+            se.bio_failed_rows(L, C, S, self.unit[:6])
+        with self.assertRaises(ValueError):
+            se.bio_failed_rows(L, C[:3], S, self.unit)
+        with self.assertRaises(ValueError):
+            se.build_bio_lp(L, C[:3], S)
+        self.assertEqual(se.evaluate_bio(L, C, S, self.unit + [1]), "invalid")
+        self.assertFalse(se.check_bio_depot_batch(L, C, S, DEPOT, list(self.B) + [0]))
+        self.assertFalse(se.check_frozen_bio_depot_sheet(S, list(self.B)[:6]))
+
+    def test_rejects_strings_and_non_iterables(self):
+        L, C, S = self.L, list(self.C), list(self.S)
+        for bad in ("0.35", b"0.35", 7, None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.bio_rows(L, bad, S)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.evaluate_bio(L, C, S, bad)
+        with self.assertRaises(ValueError):
+            se.bio_stocks_valid(L, C, "wheat")
+        with self.assertRaises(ValueError):
+            se.check_frozen_bio_depot_sheet(S, ["x"] * 7)
+
+    def test_inputs_not_mutated(self):
+        C, S, B = list(self.C), list(self.S), list(self.B)
+        c0, s0, b0 = list(C), list(S), list(B)
+        se.check_designated_bio_depot_batch(self.L, C, S, DEPOT, B)
+        se.evaluate_bio(self.L, C, S, self.unit)
+        self.assertEqual((C, S, B), (c0, s0, b0))
+
+    def test_sphere_2018_profile(self):
+        sph = se.SPHERE_2018_BIO_LIMITS
+        self.assertEqual(sph.min_vit_a_ug, 550)
+        self.assertEqual(replace(sph, min_vit_a_ug=F(500)), se.DEFAULT_BIO_LIMITS)
+        self.assertEqual(se.DEFAULT_BIO_LIMITS.min_vit_a_ug, 500)
+        sheet = se.SPHERE_2018_DEPOT_SHEET
+        self.assertEqual(sheet, (F(51), F(349), F(1377, 10), F(237, 5), F(0), F(19, 10), F(0)))
+        self.assertTrue(se.check_designated_sphere2018_depot_batch(sph, self.C, self.S, DEPOT, sheet))
+        self.assertTrue(se.check_frozen_sphere2018_depot_sheet(iter(self.S), iter(sheet)))
+        # The historical 500 µg sheet fails the 550 µg profile (worst vitamin A 510.18 µg).
+        self.assertFalse(se.check_frozen_sphere2018_depot_sheet(self.S, self.B))
+        self.assertTrue(se.check_frozen_bio_depot_sheet(self.S, self.B))
+        self.assertEqual(se.bio_depot_failures(sph, self.C, self.S, DEPOT, self.B), [6])
+        # Wrong profile is rejected in either direction.
+        self.assertFalse(se.check_designated_sphere2018_depot_batch(self.L, self.C, self.S, DEPOT,
+                                                                    sheet))
+        self.assertFalse(se.check_designated_bio_depot_batch(sph, self.C, self.S, DEPOT, sheet))
+
+    def test_fiber_functionals(self):
+        self.assertEqual(se.bio_kcal_k_with(0), se.BIO_K["kcal"])
+        for v in (F(1, 10), F(17, 100)):
+            self.assertEqual(se.bio_prot_share_k_with(v, 0), se.bio_prot_share_k(v))
+            self.assertEqual(se.bio_fat_share_k_with(v, 0), se.bio_fat_share_k(v))
+        self.assertEqual(se.bio_prot_share_k_with(F(1, 10), 2000)[3], F(-200))
+        self.assertEqual(se.bio_kcal_k_with(2000)[3], F(2000))
+
+    def test_scenario_wrappers(self):
+        S, C = list(self.S), list(self.C)
+        xs = [F(51, 1000), F(349, 1000), F(688, 5000), F(95, 2000), F(0), F(8, 5000), F(0)]
+        self.assertEqual(se.evaluate_frozen_bio_scenario(C, xs), "verified")
+        self.assertTrue(se.check_designated_bio_scenario(self.L, C, iter(S), iter(xs)))
+        self.assertEqual(se.evaluate_frozen_bio_scenario(se.SHOCK_CAPS, xs), "indeterminate")
+        self.assertEqual(se.evaluate_frozen_bio_scenario(C, xs + [0]), "invalid")
+        # P8-05: duplicate lentils and a wheat/lentil permutation pass generically only.
+        dup = [S[2]] + S[1:]
+        dup_x = [F(51, 1000), F(349, 1000), F(688, 5000), F(1, 20), F(0), F(8, 5000), F(0)]
+        self.assertEqual(se.evaluate_bio(self.L, C, dup, dup_x), "verified")
+        self.assertEqual(se.evaluate_designated_bio_scenario(self.L, C, dup, dup_x), "invalid")
+        perm = [S[2], S[1], S[0]] + S[3:]
+        perm_x = [F(19, 100), F(349, 1000), F(0), F(1, 20), F(0), F(8, 5000), F(0)]
+        self.assertEqual(se.evaluate_bio(self.L, se.SHOCK_CAPS, perm, perm_x), "verified")
+        self.assertEqual(se.evaluate_designated_bio_scenario(self.L, se.SHOCK_CAPS, perm, perm_x),
+                         "invalid")
+
+    def test_scale_deployable_side_conditions(self):
+        pair = [self.S[0], replace(self.S[0], name="second")]
+        device = se.BioDepotSpec(F(1000), (F(1, 1000), F(1, 1000)))
+        self.assertFalse(se.check_bio_scale_deployable(self.L, [F(3, 5), F(1, 1000)], pair, device,
+                                                       [F(52, 100), F(0)]))
+        self.assertTrue(se.check_bio_scale_deployable(self.L, [F(3, 5), F(1, 1000)], pair, device,
+                                                      [F(52, 100), F(1, 1000)]))
+
+    def test_combining_mark_names(self):
+        for bad in ("\ufe0f", "\u0301", "\u0301wheat", "\ufe0f\u0301"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.validate_bio_csv(write_bio_variant(set_field(0, "commodity", bad)))
+        for good in ("maïs", "avoine_é", "e\u0301_blé", "farine_é"):
+            se.validate_bio_csv(write_bio_variant(set_field(0, "commodity", good)))
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase8Gate3Pipeline(unittest.TestCase):
+    """Option C: the seven exact Sphere 2018 (550 µg) targets and their emitted witnesses."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P8_g3.lean"
+        cls.out = se.run_pipeline_phase8(BIO_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_seven_sphere_targets(self):
+        o = self.out
+        self.assertEqual(o["sphere_nominal_obj"], F(151816069207, 444962700000))
+        self.assertEqual(o["sphere_box_obj"], F(293805435141, 620369256500))
+        self.assertEqual(o["sphere_slab_obj"], F(71587451082, 157828394125))
+        self.assertEqual(o["sphere_scale_obj"], F(11570648967967, 25252543060000))
+        self.assertEqual(o["sphere_sheet_cost"], F(91833, 200000))
+        self.assertEqual(o["sphere_rescue_obj"], F(40434620271747, 75707063600000))
+        self.assertEqual(o["sphere_mass_obj"], F(888004455877, 1783815116000))
+        self.assertEqual((o["sphere_worst_vita"], o["sphere_worst_don"], o["sphere_worst_kcal"]),
+                         (F(13942, 25), F(11999, 200), F(1312528, 625)))
+        self.assertEqual(o["hist_sheet_worst_vita"], F(25509, 50))
+        taus = se.DEFAULT_BIO_DEPOT.taus
+        self.assertTrue(all(x >= t for x, t in zip(o["sphere_scale_x"], taus)))
+
+    def test_historical_targets_unchanged(self):
+        o = self.out
+        self.assertEqual(o["nominal_obj"], F(150014473957, 444962700000))
+        self.assertEqual(o["slab_obj"], F(282834276453, 631313576500))
+        self.assertEqual(o["sheet_cost"], F(90761, 200000))
+
+    def test_emitted_gate3_text(self):
+        for needle in ("def Lsphere : BioLimits := sphere2018BioLimits",
+                       "## Sphere Handbook 2018 (550 µg Vitamin A) profile (Option C)",
+                       "def sphereDepotSheet : List Rat := [(51), (349), (1377/10), (237/5), (0), (19/10), (0)]",
+                       "theorem frozen_sphere_rejects_historical_sheet",
+                       "evaluateFrozenSphere2018DepotSheet bioDepotSheet = .indeterminate",
+                       "theorem scale_deployable", "def evaluateFrozenBaselineRation",
+                       "def evaluateFrozenShockRation", "def evaluateFrozenRescueRation",
+                       "`1/8982` kg oil", "`349 + 1 = 350` kg", "`703/5000` kcal/day",
+                       "parent-DON-only", "JECFA 2010 DON PMTDI 60 µg/day",
+                       "`1/28` kg ≈ 35.714 g"):
+            self.assertIn(needle, self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit", "@@"):
+            self.assertNotIn(bad, self.text)
+
+
 if __name__ == "__main__":
     unittest.main()
