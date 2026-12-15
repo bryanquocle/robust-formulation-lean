@@ -1,5 +1,6 @@
 import RobustFormulation.Witnesses
 import RobustFormulation.Phase4Witnesses
+import RobustFormulation.Phase4Regressions
 
 -- Audit exported theorems: zero `sorry`s (`sorryAx` must never appear) and only the
 -- standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`).
@@ -83,3 +84,37 @@ import RobustFormulation.Phase4Witnesses
 #print axioms RobustFormulation.Phase4Witnesses.coupledC_no_coupled_blend
 #print axioms RobustFormulation.Phase4Witnesses.coupledC_verdict
 #print axioms RobustFormulation.Phase4Witnesses.coupledTamper_rejected_by_canonical_lp
+-- Phase 4 Gate 3 remediation (P4-01, P4-02, P4-03, P4-06, P4-07)
+#print axioms RobustFormulation.evaluateCoupledWithFarkas_length_mismatch
+#print axioms RobustFormulation.evaluateCoupledWithFarkas_length
+#print axioms RobustFormulation.checkFrozenCoupledBenchmark_sound
+#print axioms RobustFormulation.evaluateFrozenCoupledBenchmark_verified_sound
+#print axioms RobustFormulation.Phase4Witnesses.designated_bindings
+#print axioms RobustFormulation.Phase4Witnesses.coupledA_designated_por_certified
+#print axioms RobustFormulation.Phase4Witnesses.checkDesignatedCoupledPoR_sound
+#print axioms RobustFormulation.Phase4Gate3.p401_extra_invalid
+#print axioms RobustFormulation.Phase4Gate3.p401_extra_with_valid_ray_invalid
+#print axioms RobustFormulation.Phase4Gate3.p401_short_with_valid_ray_invalid
+#print axioms RobustFormulation.Phase4Gate3.p401_short_invalid
+#print axioms RobustFormulation.Phase4Gate3.p401_reordered_invalid
+#print axioms RobustFormulation.Phase4Gate3.p402_rounded_sums_to_one
+#print axioms RobustFormulation.Phase4Gate3.p402_rounded_rejected
+#print axioms RobustFormulation.Phase4Gate3.p402_rounded_fat
+#print axioms RobustFormulation.Phase4Gate3.p402_display_sum_invalid
+#print axioms RobustFormulation.Phase4Gate3.p403_frozen_verified
+#print axioms RobustFormulation.Phase4Gate3.p403_frozen_check
+#print axioms RobustFormulation.Phase4Gate3.p403_v1_frozen_rejects
+#print axioms RobustFormulation.Phase4Gate3.p403_corner_excluded
+#print axioms RobustFormulation.Phase4Gate3.p403_designated_rejects_low
+#print axioms RobustFormulation.Phase4Gate3.p403_designated_rejects_high
+#print axioms RobustFormulation.Phase4Gate3.p403_designated_rejects_eps_rob
+#print axioms RobustFormulation.Phase4Gate3.p403_designated_rejects_eps_nom
+#print axioms RobustFormulation.Phase4Gate3.p406_salty_valid
+#print axioms RobustFormulation.Phase4Gate3.p406_salty_bound
+#print axioms RobustFormulation.Phase4Gate3.p406_corner_in_box
+#print axioms RobustFormulation.Phase4Gate3.p406_corner_value
+#print axioms RobustFormulation.Phase4Gate3.p406_sup_le_nine_fifths
+#print axioms RobustFormulation.Phase4Gate3.p407_ray_checks
+#print axioms RobustFormulation.Phase4Gate3.p407_margin
+#print axioms RobustFormulation.Phase4Gate3.p407_no_coupled_blend
+#print axioms RobustFormulation.Phase4Gate3.p407_verdict
