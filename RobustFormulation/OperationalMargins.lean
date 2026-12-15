@@ -3,9 +3,16 @@ import RobustFormulation.ResidualSlab
 /-!
 # Operational margins, weighing robustness and plant batches (SPEC.md §8.3, Phase 5b)
 
-* `MarginSpec` / `tightenLimits`: additive guardbands on the statutory and house limits and a
+* `MarginSpec` / `tightenLimits`: additive guardbands on the modeled baseline limits and a
   widened yield interval; `tightenLimits_monotone` proves guardbanded compliance implies
-  compliance under the original limits.
+  compliance under the original limits. For `defaultFSISLimits` the baseline is the encoded
+  9 CFR 319.180 / 318.22 / 424.21 limits plus house specifications, under moisture-only cook
+  shrink and the SPEC.md §5/§8 exclusions; it is not a full statement of regulatory
+  compliance.
+* `checkMarginsValid` / `evaluateGuardbandedPlantBatch`: checked guardband entry point whose
+  `.verified` verdict lifts back to the baseline limits (P5-07).
+* `checkDesignatedPlantSheet` / `evaluateDesignatedPlantSheet`: the 100 kg, 0.1 kg grid,
+  50 g / 10 g benchmark sheet contract (P5-02).
 * `ScaleSpec`: batch mass, per-ingredient fractional weighing tolerances `τ j` and a realized
   seasoning band around the fixed seasoning target.
 * `buildScaleSlabLP`: the 24-row LP. Rows 0–1 (`∑ x = 1`) and 4–5 (seasoning target) are
@@ -64,7 +71,8 @@ theorem inInterval_tighten {lim : FSISLimits} {m : MarginSpec} (hm : checkMargin
   simp only [inInterval, tightenLimits] at hY ⊢
   grind
 
-/-- **Margin monotonicity:** guardbanded slab compliance implies compliance under `lim`. -/
+/-- **Margin monotonicity:** guardbanded slab compliance implies compliance under the
+    modeled baseline limits `lim` (for `defaultFSISLimits`: encoded 9 CFR 319.180 / 318.22 / 424.21 limits plus house specifications, under moisture-only cook shrink and the SPEC.md §5/§8 exclusions). -/
 theorem tightenLimits_monotone {lim : FSISLimits} {m : MarginSpec} {sb : SlabBlend}
     (hm : checkMarginsNonneg m = true) (h : SlabCompliant (tightenLimits lim m) sb) :
     SlabCompliant lim sb := by
@@ -229,7 +237,13 @@ theorem bandRows_of_ratios {lim : FSISLimits} {band : Rat} {ings : List SlabIngr
 
 /-- **Scale-robust soundness.** A nonnegative target `x` feasible for the 24-row LP stays
     compliant (with realized seasoning in the band) for every weighing `μ` with
-    `|μ j - x j| ≤ τ j`, every residual-slab realization and every yield in the interval. -/
+    `|μ j - x j| ≤ τ j`, every residual-slab realization and every yield in the interval.
+
+    Weighing domain (P5-03): the box `[x j - τ j, x j + τ j]` is the physical weighing set
+    exactly when `x j ≥ τ j` for every `j`. When `0 ≤ x j < τ j` (with `τ j > 0`) the box
+    includes negative masses the plant can never weigh, so the shift is conservatively
+    sufficient, not exact; set `τ j = 0` for a zero-use ingredient. LP optimality is over the
+    shifted 24-row LP, not over the clipped physical box. -/
 theorem scaleSlabLP_feasible_sound {lim : FSISLimits} {band : Rat}
     {ings : List SlabIngredientBox} {taus : List Rat} {x : Vec}
     (hg : checkYieldGuard lim.cookYield = true)
@@ -266,7 +280,13 @@ def checkScaleValid (ings : List SlabIngredientBox) (scale : ScaleSpec) : Bool :
   scale.taus.all (fun t => decide (0 ≤ t)) &&
   decide (vsum ings.length (Vec.ofList scale.taus) < 1) && decide (0 ≤ scale.seasoningBand)
 
-/-- Optimal certificate for the scale-robust LP, with valid inputs and tolerances. -/
+/-- Optimal certificate for the scale-robust LP, with valid inputs and tolerances.
+
+    Weighing domain (P5-03): the box `[x j - τ j, x j + τ j]` is the physical weighing set
+    exactly when `x j ≥ τ j` for every `j`. When `0 ≤ x j < τ j` (with `τ j > 0`) the box
+    includes negative masses the plant can never weigh, so the shift is conservatively
+    sufficient, not exact; set `τ j = 0` for a zero-use ingredient. LP optimality is over the
+    shifted 24-row LP, not over the clipped physical box. -/
 def checkScaleSlabOptimal (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
     (cert : PrimalDualCert) : Bool :=
   let lp := buildScaleSlabLP lim ings scale.taus scale.seasoningBand
@@ -320,6 +340,14 @@ def checkPlantInputsValid (lim : FSISLimits) (ings : List SlabIngredientBox) (sc
   decide (vsum ings.length (Vec.ofList masses) = scale.batchMassKg) &&
   checkSlabBlendValid lim (batchBlend ings masses)
 
+/-- Plant batch sheet check: valid inputs, exact target seasoning on the sheet, positive
+    minimum batch mass, and every shifted row at the worst weighing in `[M j - B τ j,
+    M j + B τ j]` kg. Compliance is against the modeled baseline limits `lim` (for `defaultFSISLimits`: encoded 9 CFR 319.180 / 318.22 / 424.21 limits plus house specifications, under moisture-only cook shrink and the SPEC.md §5/§8 exclusions).
+
+    Weighing domain (P5-03): exact when `M j ≥ B τ j` for every `j`; conservatively sufficient
+    when `0 ≤ M j < B τ j` (the interval then includes unweighable negative masses). Set
+    `τ j = 0` for a zero-use ingredient. Fractional semantics only: no grid or device binding
+    (see `checkDesignatedPlantSheet`). -/
 def checkPlantBatch (lim : FSISLimits) (ings : List SlabIngredientBox) (scale : ScaleSpec)
     (masses : List Rat) : Bool :=
   checkPlantInputsValid lim ings scale masses &&
@@ -396,5 +424,108 @@ theorem checkPlantBatch_nonempty {lim : FSISLimits} {ings : List SlabIngredientB
   have h0 : 0 ≤ scale.batchMassKg * Vec.ofList scale.taus j :=
     Rat.mul_nonneg (Rat.le_of_lt hB) (ofList_nonneg_of_all hτ j)
   exact ⟨ofList_nonneg_of_all hm j, by grind, by grind⟩
+
+/-! ## Designated benchmark plant sheet (P5-02) -/
+
+/-- Every mass is a multiple of `1 / gridDen` kg. -/
+def checkOnGrid (gridDen : Nat) (masses : List Rat) : Bool :=
+  masses.all (fun m => decide ((m * gridDen).den = 1))
+
+/-- The designated weighing spec: 100 kg batch, ±50 g on the three majors and ±10 g on the three
+    minors (ordered beef, pork, water, SPI, salt, seasoning), realized seasoning band ±0.05%. -/
+def designatedScale : ScaleSpec := defaultScale
+
+theorem designatedScale_eq : designatedScale = defaultScale := rfl
+
+theorem designatedScale_values :
+    designatedScale.batchMassKg = 100 ∧
+    designatedScale.taus = [5/10000, 5/10000, 5/10000, 1/10000, 1/10000, 1/10000] ∧
+    designatedScale.seasoningBand = 5/10000 := ⟨rfl, rfl, rfl⟩
+
+/-- The weighing spec is exactly the designated one. -/
+def isDesignatedScale (scale : ScaleSpec) : Bool :=
+  decide (scale.batchMassKg = 100) && decide (scale.taus = defaultScale.taus) &&
+  decide (scale.seasoningBand = 5/10000)
+
+/-- Designated sheet: designated scale, six lines, masses on the 0.1 kg grid, and the generic
+    `checkPlantBatch`. -/
+def checkDesignatedPlantSheet (lim : FSISLimits) (ings : List SlabIngredientBox)
+    (scale : ScaleSpec) (masses : List Rat) : Bool :=
+  isDesignatedScale scale && decide (ings.length = 6) && checkOnGrid 10 masses &&
+  checkPlantBatch lim ings scale masses
+
+/-- `.invalid` on malformed inputs, an off-grid sheet, a non-designated scale or a line count
+    other than six; `.verified` when `checkDesignatedPlantSheet` passes. -/
+def evaluateDesignatedPlantSheet (lim : FSISLimits) (ings : List SlabIngredientBox)
+    (scale : ScaleSpec) (masses : List Rat) : Verdict :=
+  if !checkPlantInputsValid lim ings scale masses || !checkOnGrid 10 masses ||
+      !isDesignatedScale scale || !decide (ings.length = 6) then .invalid
+  else if checkDesignatedPlantSheet lim ings scale masses then .verified
+  else .indeterminate
+
+theorem checkDesignatedPlantSheet_sound {lim : FSISLimits} {ings : List SlabIngredientBox}
+    {scale : ScaleSpec} {masses : List Rat}
+    (h : checkDesignatedPlantSheet lim ings scale masses = true) :
+    scale = designatedScale ∧ ings.length = 6 ∧ checkOnGrid 10 masses = true ∧
+    ∀ m : Vec, (∀ j < ings.length, 0 ≤ m j ∧
+        Vec.ofList masses j - scale.batchMassKg * Vec.ofList scale.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + scale.batchMassKg * Vec.ofList scale.taus j) →
+      SlabBandCompliant lim scale.seasoningBand
+        (slabBlendOf ings (fun j => m j / vsum ings.length m)) := by
+  simp only [checkDesignatedPlantSheet, isDesignatedScale, Bool.and_eq_true,
+    decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨hB, hτ⟩, hband⟩, hlen⟩, hgrid⟩, hpb⟩ := h
+  refine ⟨?_, hlen, hgrid, checkPlantBatch_sound hpb⟩
+  cases scale
+  simp only at hB hτ hband
+  subst hB hτ hband
+  rfl
+
+theorem evaluateDesignatedPlantSheet_verified_sound {lim : FSISLimits}
+    {ings : List SlabIngredientBox} {scale : ScaleSpec} {masses : List Rat}
+    (h : evaluateDesignatedPlantSheet lim ings scale masses = .verified) :
+    checkDesignatedPlantSheet lim ings scale masses = true := by
+  unfold evaluateDesignatedPlantSheet at h
+  split at h
+  · cases h
+  · split at h
+    · assumption
+    · cases h
+
+/-! ## Checked guardband entry point (P5-07) -/
+
+/-- Non-negative margins whose tightened limits still pass the yield guard and limit checks. -/
+def checkMarginsValid (lim : FSISLimits) (m : MarginSpec) : Bool :=
+  checkMarginsNonneg m && checkYieldGuard (tightenLimits lim m).cookYield &&
+    checkLimitsValid (tightenLimits lim m)
+
+/-- Guardbanded plant verdict: `.invalid` on invalid margins, else the generic verdict under
+    `tightenLimits lim m`. -/
+def evaluateGuardbandedPlantBatch (lim : FSISLimits) (m : MarginSpec)
+    (ings : List SlabIngredientBox) (scale : ScaleSpec) (masses : List Rat) : Verdict :=
+  if checkMarginsValid lim m = false then .invalid
+  else evaluatePlantBatch (tightenLimits lim m) ings scale masses
+
+/-- A `.verified` guardbanded sheet is compliant under the baseline limits `lim` themselves
+    (not only the tightened ones), for every weighing in tolerance, every slab realization and
+    every yield in `lim.cookYield`. -/
+theorem evaluateGuardbandedPlantBatch_verified_sound {lim : FSISLimits} {m : MarginSpec}
+    {ings : List SlabIngredientBox} {scale : ScaleSpec} {masses : List Rat}
+    (h : evaluateGuardbandedPlantBatch lim m ings scale masses = .verified) :
+    ∀ μ : Vec, (∀ j < ings.length, 0 ≤ μ j ∧
+        Vec.ofList masses j - scale.batchMassKg * Vec.ofList scale.taus j ≤ μ j ∧
+        μ j ≤ Vec.ofList masses j + scale.batchMassKg * Vec.ofList scale.taus j) →
+      SlabBandCompliant lim scale.seasoningBand
+        (slabBlendOf ings (fun j => μ j / vsum ings.length μ)) := by
+  intro μ hμ
+  unfold evaluateGuardbandedPlantBatch at h
+  split at h
+  · cases h
+  · rename_i hv
+    have hm : checkMarginsNonneg m = true := by
+      simp only [checkMarginsValid, Bool.and_eq_true, Bool.not_eq_false] at hv
+      exact hv.1.1
+    exact tightenLimits_monotone_band hm
+      (checkPlantBatch_sound (evaluatePlantBatch_verified_sound h) μ hμ)
 
 end RobustFormulation
