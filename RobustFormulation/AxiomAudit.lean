@@ -705,3 +705,21 @@ import RobustFormulation.Phase7Regressions
 #print axioms RobustFormulation.Phase7Regressions.caseC_infeasible
 #print axioms RobustFormulation.Phase7Regressions.caseD1_rows
 #print axioms RobustFormulation.Phase7Regressions.caseD2_rows
+
+-- Phase 7 Gate 3 (representative rounding, Phase7Gate3 regressions).
+#print axioms RobustFormulation.cpgBand_sound
+#print axioms RobustFormulation.checkCpgRepRounding_sound
+#print axioms RobustFormulation.checkCpgRepRounding_implies_labelValid
+#print axioms RobustFormulation.Phase7Gate3.rep_rounding_default_false
+#print axioms RobustFormulation.Phase7Gate3.rep_rounding_default_fail_list
+#print axioms RobustFormulation.Phase7Gate3.rep_rounding_truthful_panel
+#print axioms RobustFormulation.Phase7Gate3.rep_panel_label_valid
+#print axioms RobustFormulation.Phase7Gate3.default_sodium_unreachable
+#print axioms RobustFormulation.Phase7Gate3.caseB1_rep_rounding_false
+#print axioms RobustFormulation.Phase7Gate3.rep_band_edges
+#print axioms RobustFormulation.Phase7Gate3.risky_frozen_indeterminate
+#print axioms RobustFormulation.Phase7Gate3.low_lots_admissible
+#print axioms RobustFormulation.Phase7Gate3.miss_inside
+#print axioms RobustFormulation.Phase7Gate3.miss_protein_below
+#print axioms RobustFormulation.Phase7Gate3.under_zero_is_worst
+#print axioms RobustFormulation.Phase7Gate3.batch_protein_eq_23_475

@@ -220,3 +220,97 @@ theorem caseD2_rows :
   caseD2_failed_rows
 
 end RobustFormulation.Phase7Regressions
+
+/-! # Phase 7 Gate 3 regressions (`audits/phase-7/Phase7-Claude-Remediation.md`) -/
+
+namespace RobustFormulation.Phase7Gate3
+open RobustFormulation RobustFormulation.Phase7Witnesses
+
+set_option maxHeartbeats 16000000
+
+/-! ## P7-02: representative rounding versus the enforcement-tolerance challenge -/
+
+def mix : CpgBlend := cpgBatchBlend bars7 cpgBatchSheet
+def nomComps : List CpgComp := nomsCpg.map (·.comp)
+def nomNa : List Rat := nomsCpg.map (·.sodium)
+/-- What the nominal sheet truthfully rounds to per 40 g (101.9(c), half-up). -/
+def repPanel : CpgLabel := ⟨40, 120, 5/2, 1/2, 7, 4, 95⟩
+
+theorem rep_rounding_default_false :
+    checkCpgRepRounding defaultCpgLabel mix nomComps nomNa = false := by decide +kernel
+/-- Calories, total fat and protein round to the declared values; saturated fat (0.525 g → 0.5),
+    fiber (7.08 g → 7) and sodium (93.1 mg → 95) do not. -/
+theorem rep_rounding_default_fail_list :
+    40 * gRealSum cpgKcalK mix nomComps = 621319/5000 ∧
+      cpgCaloriesMatchesRep (621319/5000) 120 = true ∧
+    40 * gRealSum cpgTotalFatK mix nomComps = 57279/25000 ∧
+      cpgFatMatchesRep (57279/25000) (5/2) = true ∧
+    40 * gRealSum cpgProteinK mix nomComps = 249817/62500 ∧
+      cpgGramMatchesRep (249817/62500) 4 = true ∧
+    40 * gRealSum cpgSatFatK mix nomComps = 8202/15625 ∧
+      cpgFatMatchesRep (8202/15625) 1 = false ∧
+    40 * gRealSum cpgFiberK mix nomComps = 35379/5000 ∧
+      cpgGramMatchesRep (35379/5000) 6 = false ∧
+    1000 * 40 * gNaSum mix nomNa = 11641/125 ∧ cpgSodiumMatchesRep (11641/125) 120 = false := by
+  decide +kernel
+/-- Non-vacuity: the truthful panel passes. -/
+theorem rep_rounding_truthful_panel : checkCpgRepRounding repPanel mix nomComps nomNa = true := by
+  decide +kernel
+theorem rep_panel_label_valid : checkCpgLabelValid repPanel = true :=
+  checkCpgRepRounding_implies_labelValid rep_rounding_truthful_panel
+
+/-- Upper bound on sodium mg per 40 g over every weighing in the ±Bτ box and every lot. -/
+def maxNaBound : Rat := 40000 * vsum 7 (fun j => gRowOf (fun s => s.sodium.hi) bars7 j *
+    (Vec.ofList cpgBatchSheet j + 500 * Vec.ofList defaultCpgScale.taus j)) /
+    vsum 7 (fun j => Vec.ofList cpgBatchSheet j - 500 * Vec.ofList defaultCpgScale.taus j)
+/-- No admissible batch can contain the 117.5 mg that rounds to the declared 120 mg. -/
+theorem default_sodium_unreachable : maxNaBound = 1037608/9939 ∧ maxNaBound < 235/2 := by
+  decide +kernel
+
+def b1 : CpgBlend :=
+  cpgBlendOf (nominalCpgIngredients bars7 nomsCpg) (Vec.ofList caseB1Cert.primal)
+/-- The Case B1 `declFiber = 0` toggle is not a truthful 0 g label. -/
+theorem caseB1_rep_rounding_false : checkCpgRepRounding LcaseB1.label b1 nomComps nomNa = false := by
+  decide +kernel
+
+/-- Rounding-band edges. -/
+theorem rep_band_edges :
+    cpgCaloriesMatchesRep (115) 120 = true ∧ cpgCaloriesMatchesRep 125 120 = false ∧
+    cpgCaloriesMatchesRep (95/2) 50 = true ∧ cpgCaloriesMatchesRep (109/2) 50 = true ∧
+    cpgFatMatchesRep (1/2) (1/2) = true ∧ cpgFatMatchesRep (3/4) (1/2) = false ∧
+    cpgGramMatchesRep (3/4) 1 = false ∧ cpgGramMatchesRep (3/4) 0 = false ∧
+    cpgSodiumMatchesRep (275/2) 140 = true ∧ cpgSodiumMatchesRep 145 140 = false ∧
+    cpgSodiumMatchesRep 145 150 = true := by decide +kernel
+
+/-! ## P7-01: a real row-15 miss on valid ingredients (Python must not truncate shapes) -/
+
+def risky : List Rat := [2904/10, 173/10, 393/10, 288/10, 106/10, 111, 26/10]
+def miss : List Rat := [2899/10, 178/10, 398/10, 283/10, 101/10, 1115/10, 265/100]
+def lowLots : List CpgNom := [
+  ⟨⟨53/1000, 3/250, 14/125, 147/250, 1/25, 3/50, 23/200⟩, 1/10000⟩,
+  ⟨⟨0, 0, 0, 2/25, 43/50, 0, 9/200⟩, 1/2000⟩,
+  ⟨⟨0, 0, 1/100, 1/25, 1/50, 21/25, 13/200⟩, 1/2500⟩,
+  ⟨⟨1/20, 9/100, 17/100, 51/200, 7/100, 53/200, 9/200⟩, 1/5000⟩,
+  ⟨⟨99/200, 9/200, 7/40, 1/8, 3/200, 17/200, 3/100⟩, 1/5000⟩,
+  ⟨⟨0, 0, 1/200, 39/50, 0, 0, 41/200⟩, 1/1250⟩,
+  ⟨⟨0, 0, 0, 0, 0, 0, 1/200⟩, 39/100⟩]
+def prot (m : List Rat) : Rat := 40 * gRealSum cpgProteinK (cpgBatchBlend bars7 m) (lowLots.map (·.comp))
+
+theorem risky_frozen_indeterminate : evaluateFrozenCpgBatchSheet risky = .indeterminate := by
+  decide +kernel
+theorem low_lots_admissible : checkNominalCpgInSlab bars7 lowLots = true := by decide +kernel
+theorem miss_inside : allLt 7 (fun j => decide (qabs (Vec.ofList risky j - Vec.ofList miss j) ≤
+    defaultCpgScale.batchMassKg * Vec.ofList defaultCpgScale.taus j)) = true := by decide +kernel
+theorem miss_protein_below : prot miss = 800056/250025 ∧ prot miss < 16/5 := by decide +kernel
+
+/-! ## P7-08: out-of-box almond-butter sensitivity -/
+
+/-- Almond butter alone `d` kg below the minimizing vertex `batchWorstMass`. -/
+def under (d : Rat) : List Rat := [1449/5, 89/5, 199/5, 142/5, 101/10 - d, 223/2, 53/20]
+
+theorem under_zero_is_worst : under 0 = batchWorstMass := by decide +kernel
+theorem batch_protein_eq_23_475 :
+    prot (under 0) - 16/5 = 92/250025 ∧ prot (under (23/475)) = 16/5 ∧
+    prot (under (48/1000)) > 16/5 ∧ prot (under (49/1000)) < 16/5 := by decide +kernel
+
+end RobustFormulation.Phase7Gate3
