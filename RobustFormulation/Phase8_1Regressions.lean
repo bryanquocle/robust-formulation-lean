@@ -119,14 +119,15 @@ theorem op_guard_sheet_all_tiers :
     evaluateFrozenOpDepotSheet opGuardDepotSheet = .verified :=
   ⟨op_depot_generic_verified, op_depot_designated_verified, frozen_op_depot_verified⟩
 
-/-- It also clears the **statutory** `±5%` profile on the same depot with no guardbands. -/
+/-- It also clears the **unbuffered Sphere 2018 planning profile** (`±5%`) on the same depot
+    with no guardbands. -/
 theorem op_guard_sheet_unbuffered :
     evaluateBioOpDepotBatch Lsphere resilientCaps op5 stocks7 resilientDepot opGuardDepotSheet =
       .verified := by
   decide +kernel
 
-/-- **Extreme corners.** For every weighing in the box, every lot and every trace, the statutory
-    unbuffered profile (`op5`) holds both at fiber `0 kcal/g` with a `95%` portion and at fiber
+/-- **Extreme corners.** For every weighing in the box, every lot and every trace, the
+    unbuffered Sphere 2018 planning profile (`op5`) holds both at fiber `0 kcal/g` with a `95%` portion and at fiber
     `2 kcal/g` with a `105%` portion. Derived from `op_guard_depot_sound` by guardband
     monotonicity (`bioOp_unbuffered_of`). -/
 theorem op_guard_unbuffered_corners :
@@ -181,5 +182,144 @@ theorem frozen_length_invalid :
 /-- Guardband order: the unbuffered `±5%` spec sits below the default spec. -/
 theorem op5_le_default : op5.Le defaultBioOpSpec := by
   unfold BioOpSpec.Le BioMargins.Le; decide +kernel
+
+/-! ## Gate 3 remediation regressions (`audits/phase-8-1/Phase8_1-Gemini-Adjudication.md`)
+
+Kernel-level counterparts of the Gate 3 findings. Lean was already sound on every one of them;
+these theorems pin the exact behavior the Python pipeline must now mirror. -/
+
+namespace Phase8_1Gate3
+
+/-! ### `P81-01`: a donated reserve changes the optimum, not the scale tolerances -/
+
+/-- The frozen stocks with the microbial protein donated (`costPerKg := 0`). -/
+def donatedStocks : List BioCommodity := stocks7.map fun s =>
+  if s.name = "microbial_protein" then { s with costPerKg := 0 } else s
+
+/-- The exact optimum of the resilient `±5%` scale LP on `donatedStocks`: lentils (bin 2) drop
+    to `0 < τ₂ = 1/1000`. -/
+def donationCert : PrimalDualCert :=
+  ⟨[44285107/752400000, 349/1000, 0, 399/5000, 0, 4847/4750000, 299/5000],
+   [0, 0, 1/5760, 0, 0, 0, 17/153600, 0, 0, 0, 0, 0, 16741/115200, 0, 1729/3840, 0, 0, 223/384],
+   90011591/273600000, 90011591/273600000, 0⟩
+
+/-- Optimal but **not** deployable, and its scaled sheet is `.invalid`: exactly the case the
+    Python pipeline must refuse to emit as `res5_scale_deployable` (`ValueError` naming
+    `res5_scale` and bin 2). -/
+theorem donated_optimal_not_deployable :
+    checkBioOpScaleOptimal Lsphere resilientCaps op5 donatedStocks resilientDepot
+      donationCert = true ∧
+    checkBioOpScaleDeployable Lsphere resilientCaps op5 donatedStocks resilientDepot
+      donationCert = false ∧
+    evaluateBioOpDepotBatch Lsphere resilientCaps op5 donatedStocks resilientDepot
+      (bioScaleSheet resilientDepot 7 donationCert) = .invalid := by
+  decide +kernel
+
+/-! ### `P81-02`: exact energy guardband boundary (no float rounding in the kernel) -/
+
+/-- Worst-corner slack of the guardbanded sheet on row `i` under spec `o`. -/
+def sheetSlack (o : BioOpSpec) (i : Nat) : Rat :=
+  bioOpDepotSlack Lsphere resilientCaps o stocks7 resilientDepot opGuardDepotSheet i
+
+/-- `defaultBioOpSpec` with energy guardband `marginKcal := k`. -/
+def kcalSpec (k : Rat) : BioOpSpec :=
+  { defaultBioOpSpec with margins := { defaultBioMargins with marginKcal := k } }
+
+/-- At `marginKcal = 25.247755` the energy row is exactly tight (`.verified`); `10⁻¹⁶` more
+    leaves slack `-1/9500000000000000` (`.indeterminate`). A binary64 `2100.0` limit would round
+    that `10⁻¹⁶` away. -/
+theorem kcal_margin_exact_boundary :
+    sheetSlack (kcalSpec (25247755/1000000)) 2 = 0 ∧
+    evaluateBioOpDepotBatch Lsphere resilientCaps (kcalSpec (25247755/1000000)) stocks7
+      resilientDepot opGuardDepotSheet = .verified ∧
+    sheetSlack (kcalSpec (25247755/1000000 + 1/10000000000000000)) 2 = -1/9500000000000000 ∧
+    evaluateBioOpDepotBatch Lsphere resilientCaps
+      (kcalSpec (25247755/1000000 + 1/10000000000000000)) stocks7 resilientDepot
+      opGuardDepotSheet = .indeterminate := by
+  decide +kernel
+
+/-! ### `P81-03`: shape, stock validity and sign precede any certificate -/
+
+/-- Empty caps make the configuration invalid, so a valid scale certificate is not deployable. -/
+theorem scale_deployable_rejects_empty_caps :
+    checkBioOpScaleDeployable Lsphere [] defaultBioOpSpec stocks7 resilientDepot
+      opScaleCert = false := by
+  decide +kernel
+
+/-- A negative amount (`-1 mg` sugar) is `.invalid`, never diagnosed row by row. -/
+theorem negative_amount_invalid :
+    evaluateBioOp Lsphere resilientCaps defaultBioOpSpec
+      (bioRationOf stocks7 (Vec.ofList [315/10000, 3439/10000, 1439/10000, 636/10000, -1/1000000,
+        17/10000, 161/10000])) = .invalid := by
+  decide +kernel
+
+/-! ### `P81-05`: exact one-axis survival boundaries of the guardbanded sheet
+
+Headroom of `opGuardDepotSheet`, changing one uncertainty axis at a time. Guarded profile:
+portions up to `±679/13571` (≈ ±5.003316%, DON binds) and tolerances up to `609883/607602 τ`
+(≈ 1.003754×, row 3 protein share binds). Unbuffered Sphere 2018 planning profile (`op5`):
+portions up to `±1371029/22371029` (≈ ±6.128592%) and tolerances up to `7288245/2238694 τ`
+(≈ 3.255579×, energy binds). Each boundary passes and `10⁻⁷` beyond it fails. All of it rests
+on homogeneous batch mixing (see `BioOperational`). -/
+
+/-- Tier 1 acceptance of the guardbanded sheet under spec `o` and depot `d`. -/
+def sheetPasses (o : BioOpSpec) (d : BioDepotSpec := resilientDepot) : Bool :=
+  checkBioOpDepotBatch Lsphere resilientCaps o stocks7 d opGuardDepotSheet
+
+/-- `resilientDepot` with every tolerance scaled by `q`. -/
+def widerDepot (q : Rat) : BioDepotSpec :=
+  { resilientDepot with taus := resilientDepot.taus.map (· * q) }
+
+theorem guarded_portion_boundary :
+    sheetSlack defaultBioOpSpec 3 = 2281/500000 ∧ sheetSlack defaultBioOpSpec 8 = 3/1750 ∧
+    sheetPasses { defaultBioOpSpec with deltaP := 679/13571 } = true ∧
+    sheetPasses { defaultBioOpSpec with deltaP := 679/13571 + 1/10000000 } = false := by
+  decide +kernel
+
+theorem unbuffered_portion_boundary :
+    sheetPasses (unbufferedOpSpec 2000 (1371029/22371029)) = true ∧
+    sheetPasses (unbufferedOpSpec 2000 (1371029/22371029 + 1/10000000)) = false := by
+  decide +kernel
+
+theorem guarded_tolerance_boundary :
+    sheetPasses defaultBioOpSpec (widerDepot (609883/607602)) = true ∧
+    sheetPasses defaultBioOpSpec (widerDepot (609883/607602 + 1/10000000)) = false := by
+  decide +kernel
+
+theorem unbuffered_tolerance_boundary :
+    sheetPasses op5 (widerDepot (7288245/2238694)) = true ∧
+    sheetPasses op5 (widerDepot (7288245/2238694 + 1/10000000)) = false := by
+  decide +kernel
+
+/-! ### `P81-08`: one compact six-row Farkas ray certifies both cliffs
+
+The published 8-row HiGHS rays (`baselineCliffRay`, `rescueCliffRay`) are unchanged. `±2%` and
+`±10%` are tested infeasible points beyond the exact cliffs (≈ 1.784593% for baseline caps,
+≈ 9.859634% for rescue caps), not the breakpoints themselves. -/
+
+/-- Rows `[2, 3, 8, 12, 13, 17]`: energy, protein share, DON, lentil, oil and premix caps. -/
+def shortRay : FarkasCert :=
+  ⟨[0, 0, 17465, 173600, 0, 0, 0, 0, 221474, 0, 0, 0, 14098310, 129153660, 0, 0, 0, 394770425]⟩
+
+theorem short_ray_rows :
+    (List.range 18).filter (fun i => shortRay.ray.getD i 0 ≠ 0) = [2, 3, 8, 12, 13, 17] := by
+  decide +kernel
+
+theorem short_ray_both_cliffs :
+    evaluateBioOpWithFarkas Lsphere baselineCaps op2 stocks7 [0, 0, 0, 0, 0, 0, 0] shortRay =
+      .infeasible ∧
+    evaluateBioOpWithFarkas Lsphere rescueCaps op10 stocks7 [0, 0, 0, 0, 0, 0, 0] shortRay =
+      .infeasible := by
+  decide +kernel
+
+/-- Length guard: a 17- or 19-entry ray is never accepted. -/
+theorem short_ray_length_guard :
+    evaluateBioOpWithFarkas Lsphere baselineCaps op2 stocks7 [0, 0, 0, 0, 0, 0, 0]
+      ⟨shortRay.ray.dropLast⟩ = .indeterminate ∧
+    evaluateBioOpWithFarkas Lsphere rescueCaps op10 stocks7 [0, 0, 0, 0, 0, 0, 0]
+      ⟨shortRay.ray ++ [0]⟩ = .indeterminate := by
+  decide +kernel
+
+end Phase8_1Gate3
 
 end RobustFormulation.Phase8_1Regressions

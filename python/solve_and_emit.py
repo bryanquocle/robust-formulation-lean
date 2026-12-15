@@ -5140,53 +5140,139 @@ P81_DELTA_10 = Fraction(1, 10)
 P81_SLACK_ROWS = (2, 3, 4, 5, 6, 8, 12, 13)
 
 
+def _op_rat(v, label: str = "value") -> Fraction:
+    """Phase 8.1 exact-rational coercion (Gate 3 `P81-02` / `P81-G01`): accepts `Fraction`,
+    non-`bool` `int` and finite `Decimal` only. `float`, `bool`, `None`, strings, non-finite
+    `Decimal` and every other type raise ValueError, so no binary64 rounding ever enters a
+    Phase 8.1 slack (`2100.0 + Fraction(1, 10**16)` would silently drop the `10**-16`)."""
+    if isinstance(v, bool) or not isinstance(v, (Fraction, int, Decimal)):
+        raise ValueError(f"{label} must be an exact rational (Fraction, int or finite Decimal), "
+                         f"not {type(v).__name__}")
+    if isinstance(v, Decimal) and not v.is_finite():
+        raise ValueError(f"{label} must be finite, not {v}")
+    return Fraction(v)
+
+
+def _op_fracs(x, label: str) -> tuple:
+    """`_bio_seq` (materialize once; `str` / `bytes` / non-iterables raise ValueError), then
+    `_op_rat` on every element: `bool`, `float`, `NaN` / `Infinity` and `"x"` raise ValueError."""
+    return tuple(_op_rat(v, label) for v in _bio_seq(x, label))
+
+
+def _exact_bio_limits(lim) -> BioLimits:
+    """A `BioLimits` with all 13 fields coerced by `_op_rat`. Raises ValueError on any other
+    type or on a `float` / `bool` / non-finite field (e.g. `min_kcal = 2100.0`)."""
+    if not isinstance(lim, BioLimits):
+        raise ValueError(f"limits must be BioLimits, not {type(lim).__name__}")
+    return BioLimits(*(_op_rat(getattr(lim, f), f"limits.{f}") for f in BioLimits.__slots__))
+
+
+def _exact_bio_depot(depot) -> BioDepotSpec:
+    """A `BioDepotSpec` with an exact batch size and an exact tolerance tuple. Raises ValueError
+    on a wrong type, a non-sequence `taus` or any non-exact value."""
+    if not isinstance(depot, BioDepotSpec) or not isinstance(depot.taus, (tuple, list)):
+        raise ValueError("depot must be a BioDepotSpec with a tuple or list of tolerances")
+    return BioDepotSpec(_op_rat(depot.batch_persons, "depot.batch_persons"),
+                        tuple(_op_rat(t, "depot.taus") for t in depot.taus))
+
+
+def _op_depot_valid(ss, depot) -> bool:
+    """Lean `checkBioDepotValid` on exact inputs: positive batch, one non-negative tolerance per
+    stock. False, never an exception, on a malformed or non-exact depot."""
+    try:
+        ss, d = _bio_seq(ss, "stocks"), _exact_bio_depot(depot)
+    except ValueError:
+        return False
+    return d.batch_persons > 0 and len(d.taus) == len(ss) and all(t >= 0 for t in d.taus)
+
+
+def _op_commodity_exact(s) -> bool:
+    """`bio_commodity_shape_valid` plus `_op_rat` on every interval end and the cost. Note
+    `isinstance(False, int)` is True in Python, so the frozen shape guard alone accepts `bool`."""
+    if not bio_commodity_shape_valid(s):
+        return False
+    try:
+        for iv in (*s.comp, s.residual, *s.traces):
+            _op_rat(iv[0], "commodity interval")
+            _op_rat(iv[1], "commodity interval")
+        _op_rat(s.cost, "commodity cost")
+    except ValueError:
+        return False
+    return True
+
+
+def _op_stocks_valid(lim, caps, ss) -> bool:
+    """Lean `checkBioStocksValid` on exact inputs: exact limits (`_exact_bio_limits`), exact
+    caps, exact commodity records and then the frozen `bio_stocks_valid`. False, never an
+    exception, on any malformed or non-exact input."""
+    try:
+        lim, ss, caps = _exact_bio_limits(lim), _bio_seq(ss, "stocks"), _op_fracs(caps, "caps")
+    except ValueError:
+        return False
+    return all(_op_commodity_exact(s) for s in ss) and bio_stocks_valid(lim, caps, ss)
+
+
+def _op_scale_failures(taus, xs) -> list[int]:
+    """Bins that break the `checkBioOpScaleDeployable` side conditions: `x_j < tau_j`, or a
+    closed bin (`tau_j = 0`) with `x_j != 0`."""
+    return [j for j, (t, x) in enumerate(zip(taus, xs)) if x < t or (t == 0 and x != 0)]
+
+
 def unbuffered_op_spec(fib_max, delta_p) -> BioOpSpec:
-    """Mirror of Lean `unbufferedOpSpec`: no guardbands."""
-    return BioOpSpec(Fraction(fib_max), Fraction(delta_p), ZERO_BIO_MARGINS)
+    """Mirror of Lean `unbufferedOpSpec`: no guardbands. Raises ValueError unless both values
+    are exact rationals (`unbuffered_op_spec(2000, 0.05)` is rejected: `Fraction(0.05)` is
+    `3602879701896397/72057594037927936`, not `1/20`)."""
+    return BioOpSpec(_op_rat(fib_max, "fib_max"), _op_rat(delta_p, "delta_p"), ZERO_BIO_MARGINS)
 
 
 def _margin_values(m) -> tuple:
     if not isinstance(m, BioMargins):
         raise ValueError(f"margins must be BioMargins, not {type(m).__name__}")
-    try:
-        return tuple(Fraction(getattr(m, f)) for f in BioMargins.__slots__)
-    except (TypeError, ValueError, ZeroDivisionError) as exc:
-        raise ValueError("margins must be rational") from exc
+    return tuple(_op_rat(getattr(m, f), f"margins.{f}") for f in BioMargins.__slots__)
 
 
 def bio_margins_valid(m) -> bool:
-    """Lean `checkBioMarginsValid`: every guardband non-negative. False on a malformed shape."""
+    """Lean `checkBioMarginsValid`: every guardband an exact non-negative rational. Always a
+    `bool`: False (never OverflowError) on `inf`, `NaN`, `float`, `bool` or a malformed shape."""
     try:
         return all(v >= 0 for v in _margin_values(m))
-    except ValueError:
+    except (ValueError, TypeError):
         return False
+
+
+def _op_spec_values(op) -> tuple:
+    """`(fib_max, delta_p)` of a `BioOpSpec`, exact. Raises ValueError otherwise."""
+    if not isinstance(op, BioOpSpec):
+        raise ValueError(f"operational spec must be BioOpSpec, not {type(op).__name__}")
+    return _op_rat(op.fib_max, "fib_max"), _op_rat(op.delta_p, "delta_p")
 
 
 def bio_op_spec_valid(op) -> bool:
     """Lean `checkBioOpSpecValid`: `0 <= fib_max`, `0 <= delta_p < 1`, non-negative margins.
-    False, never an exception, on a malformed shape."""
-    if not isinstance(op, BioOpSpec):
-        return False
+    Always a `bool`: False (never OverflowError) on `inf`, `NaN`, `float`, `bool` or a
+    malformed shape."""
     try:
-        fib, dp = Fraction(op.fib_max), Fraction(op.delta_p)
-    except (TypeError, ValueError, ZeroDivisionError):
+        fib, dp = _op_spec_values(op)
+    except (ValueError, TypeError):
         return False
     return fib >= 0 and 0 <= dp < 1 and bio_margins_valid(op.margins)
 
 
 def tighten_bio_caps(caps, buf) -> tuple:
     """Lean `tightenBioCaps`: subtract `buf` from every positive cap, keep zero caps at zero.
-    A cap in `(0, buf)` goes negative (rejected downstream), never clamped to 0."""
-    caps, buf = _bio_fracs(caps, "caps"), Fraction(buf)
+    A cap in `(0, buf)` goes negative (rejected downstream), never clamped to 0. Exact inputs
+    only (ValueError otherwise)."""
+    caps, buf = _op_fracs(caps, "caps"), _op_rat(buf, "cap buffer")
     return tuple(Fraction(0) if c == 0 else c - buf for c in caps)
 
 
 def tighten_bio_op_limits(lim: BioLimits, op: BioOpSpec) -> BioLimits:
-    """Lean `tightenBioOpLimits`. Raises ValueError unless `bio_op_spec_valid(op)` (so the
-    `1 - delta_p` divisor is positive)."""
+    """Lean `tightenBioOpLimits`. Raises ValueError unless `lim` is exact (`_exact_bio_limits`:
+    `min_kcal = 2100.0` is rejected) and `bio_op_spec_valid(op)` (so `1 - delta_p > 0`)."""
+    lim = _exact_bio_limits(lim)
     if not bio_op_spec_valid(op):
         raise ValueError("invalid operational spec (fib_max, delta_p or margins)")
-    dp = Fraction(op.delta_p)
+    _, dp = _op_spec_values(op)
     m = dict(zip(BioMargins.__slots__, _margin_values(op.margins)))
     return replace(lim,
                    min_kcal=(lim.min_kcal + m["margin_kcal"]) / (1 - dp),
@@ -5201,24 +5287,33 @@ def tighten_bio_op_limits(lim: BioLimits, op: BioOpSpec) -> BioLimits:
 
 def bio_op_valid(lim: BioLimits, caps, op) -> bool:
     """Lean `checkBioOpValid`: valid limits and caps, a valid spec, valid tightened limits and
-    tightened caps (a cap in `(0, margin_cap_kg)` fails here)."""
-    caps = _bio_fracs(caps, "caps")
+    tightened caps (a cap in `(0, margin_cap_kg)` fails here). Non-exact limits or spec give
+    False; a non-sequence or non-exact cap element raises ValueError (as in Phase 8)."""
+    caps = _op_fracs(caps, "caps")
+    try:
+        lim = _exact_bio_limits(lim)
+    except ValueError:
+        return False
     if not (bio_limits_valid(lim) and all(c >= 0 for c in caps) and bio_op_spec_valid(op)):
         return False
-    tight = tighten_bio_caps(caps, op.margins.margin_cap_kg)
+    tight = tighten_bio_caps(caps, _margin_values(op.margins)[6])
     return bio_limits_valid(tighten_bio_op_limits(lim, op)) and all(c >= 0 for c in tight)
 
 
 def bio_op_rows(lim: BioLimits, caps, op: BioOpSpec, ss):
     """Exact mirror of Lean `bioOpRow`: `bio_rows` on the tightened limits and caps, with rows
-    3–4 (protein and fat energy shares) at fiber factor `fib_max`. Raises ValueError on an
-    invalid spec or unless there is exactly one cap per stock (never zero-padded)."""
-    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    3–4 (protein and fat energy shares) at fiber factor `fib_max`. Raises ValueError on
+    non-exact or invalid stocks / limits / spec, or unless there is exactly one cap per stock
+    (never zero-padded). Every coefficient and right-hand side is an exact `Fraction`."""
+    ss, caps = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps")
     if len(caps) != len(ss):
         raise ValueError(f"need one stock cap per stock: {len(caps)} caps for {len(ss)} stocks")
+    lim = _exact_bio_limits(lim)
+    if not _op_stocks_valid(lim, caps, ss):
+        raise ValueError("invalid or non-exact biosecurity stocks")
     tl = tighten_bio_op_limits(lim, op)
-    rows = bio_rows(tl, tighten_bio_caps(caps, op.margins.margin_cap_kg), ss)
-    fib = Fraction(op.fib_max)
+    fib, _ = _op_spec_values(op)
+    rows = bio_rows(tl, tighten_bio_caps(caps, _margin_values(op.margins)[6]), ss)
     rows[3] = ([b_slab_lower(bio_prot_share_k_with(tl.min_prot_share, fib), s) for s in ss],
                Fraction(0))
     rows[4] = ([b_slab_lower(bio_fat_share_k_with(tl.min_fat_share, fib), s) for s in ss],
@@ -5227,8 +5322,10 @@ def bio_op_rows(lim: BioLimits, caps, op: BioOpSpec, ss):
 
 
 def require_bio_op(lim: BioLimits, caps, op, ss) -> None:
-    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
-    require_bio_stocks(lim, caps, ss)
+    ss, caps = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps")
+    if not _op_stocks_valid(lim, caps, ss):
+        raise ValueError("invalid biosecurity stocks (non-exact values, limits, caps, shape, "
+                         "quarantine, bounds, duplicates or empty slab)")
     if not bio_op_valid(lim, caps, op):
         raise ValueError("invalid operational configuration (spec, margins, tightened limits or "
                          "a positive cap below the cap buffer)")
@@ -5236,33 +5333,34 @@ def require_bio_op(lim: BioLimits, caps, op, ss) -> None:
 
 def build_bio_op_lp(lim: BioLimits, caps, op: BioOpSpec, ss) -> LP:
     """Lean `buildBioOpSlabLP` (cost objective)."""
-    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    ss, caps = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps")
     require_bio_op(lim, caps, op, ss)
     rows = bio_op_rows(lim, caps, op, ss)
-    return LP([r[0] for r in rows], [r[1] for r in rows], [s.cost for s in ss])
+    return LP([r[0] for r in rows], [r[1] for r in rows], [Fraction(s.cost) for s in ss])
 
 
 def build_bio_op_scale_lp(lim: BioLimits, caps, op: BioOpSpec, ss, depot: BioDepotSpec) -> LP:
     """Lean `buildBioOpScaleLP`: every operational row shifted by `sum |A_ij| tau_j`; a closed
     position's cap row is raised to 0 when the shifted value is not positive."""
-    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    ss, caps = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps")
     require_bio_op(lim, caps, op, ss)
-    if not bio_depot_valid(ss, depot):
-        raise ValueError("invalid depot spec (batch, tolerance count or sign)")
-    taus = [Fraction(t) for t in depot.taus]
+    if not _op_depot_valid(ss, depot):
+        raise ValueError("invalid depot spec (type, exactness, batch, tolerance count or sign)")
+    taus = _exact_bio_depot(depot).taus
     out = []
     for i, (a, rhs) in enumerate(bio_op_rows(lim, caps, op, ss)):
         v = rhs + sum((qabs(aj) * t for aj, t in zip(a, taus)), Fraction(0))
         if i >= 11 and taus[i - 11] == 0 and v <= 0:
             v = Fraction(0)
         out.append((a, v))
-    return LP([r[0] for r in out], [r[1] for r in out], [s.cost for s in ss])
+    return LP([r[0] for r in out], [r[1] for r in out], [Fraction(s.cost) for s in ss])
 
 
 def evaluate_bio_op(lim: BioLimits, caps, op, ss, xs) -> str:
-    """Mirror of Lean `evaluateBioOp` on `bioRationOf ss xs`."""
-    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
-    if not (len(xs) == len(ss) and all(x >= 0 for x in xs) and bio_stocks_valid(lim, caps, ss)
+    """Mirror of Lean `evaluateBioOp` on `bioRationOf ss xs`. Non-exact caps / amounts raise
+    ValueError; non-exact limits, spec or stocks give "invalid"."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(xs, "amounts")
+    if not (len(xs) == len(ss) and all(x >= 0 for x in xs) and _op_stocks_valid(lim, caps, ss)
             and bio_op_valid(lim, caps, op)):
         return "invalid"
     rows = bio_op_rows(lim, caps, op, ss)
@@ -5271,41 +5369,57 @@ def evaluate_bio_op(lim: BioLimits, caps, op, ss, xs) -> str:
 
 
 def bio_op_failed_rows(lim: BioLimits, caps, op, ss, xs) -> list[int]:
-    """Indices of the operational rows `xs` fails. Raises ValueError on invalid inputs or unless
-    there is exactly one amount per stock."""
-    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
+    """Indices of the operational rows `xs` fails. Raises ValueError on invalid inputs, unless
+    there is exactly one amount per stock, or on any negative amount (Gate 3 `P81-03b`: Lean
+    `evaluateBioOp` calls such a ration `.invalid`, so no row diagnosis applies)."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(xs, "amounts")
     require_bio_op(lim, caps, op, ss)
     if len(xs) != len(ss):
         raise ValueError(f"need one amount per stock: {len(xs)} amounts for {len(ss)} stocks")
+    if any(x < 0 for x in xs):
+        raise ValueError("amounts must be non-negative")
     rows = bio_op_rows(lim, caps, op, ss)
     lhs = mat_vec([r[0] for r in rows], list(xs))
     return [i for i, (v, r) in enumerate(zip(lhs, rows)) if v < r[1]]
 
 
 def check_bio_op_scale_deployable(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, xs) -> bool:
-    """Side conditions of Lean `checkBioOpScaleDeployable` on a scale primal (optimality is
-    checked in Lean): valid configuration, positive total, `tau_j <= x_j`, closed bins at 0."""
-    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
-    if not bio_op_valid(lim, caps, op):
+    """Every side condition of Lean `checkBioOpScaleDeployable` on the inputs and a scale
+    primal `xs` (Gate 3 `P81-03a`): exact valid stocks (`_op_stocks_valid`), a valid operational
+    configuration (`bio_op_valid`), a valid exact depot, one amount per stock, a positive total,
+    `tau_j <= x_j` and closed bins at zero. LP optimality is not checked here: `solve_exact`
+    rebuilds the certificate and Lean checks it (`checkBioOpScaleOptimal`)."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(xs, "amounts")
+    if not (_op_stocks_valid(lim, caps, ss) and bio_op_valid(lim, caps, op)
+            and _op_depot_valid(ss, depot) and len(xs) == len(ss)):
         return False
-    return check_bio_scale_deployable(lim, caps, ss, depot, xs)
+    taus = _exact_bio_depot(depot).taus
+    return sum(xs, Fraction(0)) > 0 and not _op_scale_failures(taus, xs)
 
 
 def bio_op_depot_inputs_valid(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> bool:
-    """Lean `checkBioOpDepotInputsValid`: `bio_depot_inputs_valid` plus `bio_op_valid`."""
-    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
-    return (bio_depot_inputs_valid(lim, caps, ss, depot, masses)
-            and bio_op_valid(lim, caps, op))
+    """Lean `checkBioOpDepotInputsValid` (`checkBioDepotInputsValid && checkBioOpValid`) on
+    exact inputs: one mass per stock, valid exact stocks and depot, the MassBox
+    (`P tau_j <= M_j`), closed bins at zero, a positive total and a valid configuration."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(masses, "masses")
+    if not (len(masses) == len(ss) and _op_stocks_valid(lim, caps, ss)
+            and _op_depot_valid(ss, depot) and bio_op_valid(lim, caps, op)):
+        return False
+    d = _exact_bio_depot(depot)
+    p = d.batch_persons
+    return (all(p * t <= m and (t != 0 or m == 0) for m, t in zip(masses, d.taus))
+            and sum(masses, Fraction(0)) > 0)
 
 
 def bio_op_depot_slacks(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> list:
-    """Lean `bioOpDepotSlack` for every row: worst-corner left side minus right-hand side.
-    Raises ValueError on malformed inputs."""
-    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    """Lean `bioOpDepotSlack` for every row: worst-corner left side minus right-hand side, in
+    exact `Fraction`s. Raises ValueError on malformed or non-exact inputs."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(masses, "masses")
     if not bio_op_depot_inputs_valid(lim, caps, op, ss, depot, masses):
         raise ValueError("malformed operational depot inputs (see checkBioOpDepotInputsValid)")
-    p, taus = Fraction(depot.batch_persons), [Fraction(t) for t in depot.taus]
-    return [sum((lower_term(aj, m / p - t, m / p + t) for aj, m, t in zip(a, masses, taus)),
+    d = _exact_bio_depot(depot)
+    p = d.batch_persons
+    return [sum((lower_term(aj, m / p - t, m / p + t) for aj, m, t in zip(a, masses, d.taus)),
                 Fraction(0)) - rhs
             for a, rhs in bio_op_rows(lim, caps, op, ss)]
 
@@ -5316,8 +5430,9 @@ def bio_op_depot_failures(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, mas
 
 
 def check_bio_op_depot_batch(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> bool:
-    """Mirror of Lean `checkBioOpDepotBatch` (Tier 1, generic)."""
-    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    """Mirror of Lean `checkBioOpDepotBatch` (Tier 1, generic). Non-exact caps / masses raise
+    ValueError; non-exact limits, spec, depot or stocks give False."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(masses, "masses")
     if not bio_op_depot_inputs_valid(lim, caps, op, ss, depot, masses):
         return False
     return not bio_op_depot_failures(lim, caps, op, ss, depot, masses)
@@ -5327,8 +5442,10 @@ def check_designated_op_depot_batch(lim: BioLimits, caps, op, ss, depot: BioDepo
                                     masses) -> bool:
     """Mirror of Lean `checkDesignatedOpDepotBatch` (Tier 2): `SPHERE_2018_BIO_LIMITS`,
     `RESILIENT_CAPS`, `RESILIENT_DEPOT`, `DEFAULT_BIO_OP_SPEC`, canonical role order, distinct
-    non-blank trimmed names, the 0.1 kg grid and `check_bio_op_depot_batch`."""
-    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    non-blank trimmed names, the 0.1 kg grid and `check_bio_op_depot_batch`. Names are trimmed
+    of ASCII whitespace only (Lean `bioTrimName`, kept reducible for the kernel); Unicode name
+    hygiene is enforced at CSV ingestion (`validate_bio_csv`), not on direct records."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _op_fracs(caps, "caps"), _op_fracs(masses, "masses")
     return (lim == SPHERE_2018_BIO_LIMITS and caps == RESILIENT_CAPS
             and depot == RESILIENT_DEPOT and op == DEFAULT_BIO_OP_SPEC
             and all(bio_commodity_shape_valid(s) for s in ss)
@@ -5340,8 +5457,9 @@ def check_designated_op_depot_batch(lim: BioLimits, caps, op, ss, depot: BioDepo
 
 def check_frozen_op_depot_sheet(ss, masses) -> bool:
     """Mirror of Lean `checkFrozenOpDepotSheet` (Tier 3): the stocks must be exactly
-    `FROZEN_BIO_STOCKS` (Lean `stocks7`), then the designated check."""
-    ss, masses = _bio_seq(ss, "stocks"), _bio_fracs(masses, "masses")
+    `FROZEN_BIO_STOCKS` (Lean `stocks7`), then the designated check. It certifies any valid
+    0.1 kg grid sheet over those stocks, not only `OP_GUARD_DEPOT_SHEET`."""
+    ss, masses = _bio_seq(ss, "stocks"), _op_fracs(masses, "masses")
     return (ss == FROZEN_BIO_STOCKS and len(masses) == 7
             and check_designated_op_depot_batch(SPHERE_2018_BIO_LIMITS, RESILIENT_CAPS,
                                                 DEFAULT_BIO_OP_SPEC, ss, RESILIENT_DEPOT, masses))
@@ -5349,6 +5467,10 @@ def check_frozen_op_depot_sheet(ss, masses) -> bool:
 
 def _active_rows(ray) -> list[int]:
     return [i for i, v in enumerate(ray) if v != 0]
+
+
+#: The canonical Phase 8.1 source, resolved next to this module (independent of the cwd).
+_P81_CANON_CSV = Path(__file__).resolve().parent.parent / "data" / "biosecurity_ration_stocks.csv"
 
 
 def run_pipeline_phase8_1(csv_path: Path, emit: Path) -> dict:
@@ -5380,6 +5502,18 @@ def run_pipeline_phase8_1(csv_path: Path, emit: Path) -> dict:
                                                 res5_scale.x)
     guard_deploy = check_bio_op_scale_deployable(sph, RESILIENT_CAPS, DEFAULT_BIO_OP_SPEC, ss,
                                                  RESILIENT_DEPOT, guard.x)
+    # Gate 3 `P81-01`: never emit a `*_deployable ... := by decide +kernel` theorem the kernel
+    # would reject. Checked before `emit` is opened, so an existing file is left untouched.
+    undeployable = []
+    for scen, ok, xs in (("res5_scale", res5_deploy, res5_scale.x),
+                         ("guard_scale", guard_deploy, guard.x)):
+        if not ok:
+            bins = _op_scale_failures(taus, xs)
+            empty = "" if sum(xs, Fraction(0)) > 0 else ", empty total mass"
+            undeployable.append(f"{scen} (failing bins {bins}{empty})")
+    if undeployable:
+        raise ValueError("scale optimum not deployable for the resilient depot: "
+                         + "; ".join(undeployable) + f" (tolerances {[q(t) for t in taus]})")
     sheet = list(OP_GUARD_DEPOT_SHEET)
     if not check_designated_op_depot_batch(sph, RESILIENT_CAPS, DEFAULT_BIO_OP_SPEC, ss,
                                            RESILIENT_DEPOT, sheet):
@@ -5415,8 +5549,20 @@ def run_pipeline_phase8_1(csv_path: Path, emit: Path) -> dict:
         "sheet_total": q(sheet_total), "slack_rows": rows(P81_SLACK_ROWS), "slacks": qlist(slacks),
         "sph_sheet_failed": rows(sph_sheet_failed),
     }
-    if tuple(ss) == FROZEN_BIO_STOCKS:
+    # Gate 3 `P81-04`: the canonical banner needs the exact canonical source text, not only an
+    # equal stock tuple (a notes-only edit parses to `FROZEN_BIO_STOCKS` too).
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        raw_csv = handle.read()
+    try:
+        with _P81_CANON_CSV.open("r", encoding="utf-8", newline="") as handle:
+            canon_csv = handle.read()
+    except OSError:
+        canon_csv = None
+    if tuple(ss) == FROZEN_BIO_STOCKS and raw_csv == canon_csv:
         tok["provenance"] = "data/biosecurity_ration_stocks.csv"
+    elif tuple(ss) == FROZEN_BIO_STOCKS:
+        tok["provenance"] = (f"{csv_path.name} (matches FROZEN_BIO_STOCKS data contract; source "
+                             "differs from data/biosecurity_ration_stocks.csv)")
     else:
         tok["provenance"] = (f"{csv_path.name} (CUSTOM CSV, differs from FROZEN_BIO_STOCKS; "
                              "stocks7 reflects caller inputs, not the frozen benchmark)")
@@ -5442,10 +5588,15 @@ def run_pipeline_phase8_1(csv_path: Path, emit: Path) -> dict:
 
 LEAN_TEMPLATE_P8_1 = """-- GENERATED by python/solve_and_emit.py --emit-phase8-1 from @@provenance@@.
 -- Do not edit by hand. Phase 8.1 (SPEC.md §12, Track E): operational guardbands, universal fiber
--- energy `e_fib ∈ [0, 2000]` kcal/kg (FAO Food and Nutrition Paper 77: 2 kcal/g) and individual
--- portion heterogeneity `α ∈ [1 - δ_p, 1 + δ_p]` on the untouched Phase 8 biosecurity ration.
--- Limits are the Sphere Handbook 2018 profile `Lsphere` (550 µg RAE vitamin A); every Phase 8
--- target and witness is unchanged.
+-- energy `e_fib ∈ [0, 2000]` kcal/kg and individual portion heterogeneity
+-- `α ∈ [1 - δ_p, 1 + δ_p]` on the untouched Phase 8 biosecurity ration. `2000` kcal/kg is FAO
+-- Food and Nutrition Paper 77 Ch. 3's general 2.0 kcal/g (8 kJ/g) fiber factor, derived from an
+-- assumed 70% fermentability; it is a modeling band, not an empirical ceiling for every fiber.
+-- The carbohydrate coordinate is available carbohydrate as separated in FNP 77 Ch. 2, not total
+-- carbohydrate by difference, so lots must be assayed on that basis.
+-- Limits are the Sphere Handbook 2018 planning profile `Lsphere` (550 µg RAE vitamin A), a
+-- voluntary humanitarian population-planning target, not a statute or an individual clinical
+-- standard; every Phase 8 target and witness is unchanged.
 -- Trusted, not proved: portion scaling assumes homogeneous batch mixing (each portion is `α / P`
 -- of one blend; single-scoop segregation or demixing is not modeled), plus every Phase 8
 -- exclusion (supplier COA honesty and bulk mycotoxin sampling variance, modified DON,
@@ -5476,7 +5627,8 @@ def fibOp : BioOpSpec := unbufferedOpSpec 2000 0
 def zeroOp : BioOpSpec := unbufferedOpSpec 0 0
 /-- Fiber in `[0, 2000]`, portions `±2%`, no guardbands. -/
 def op2 : BioOpSpec := unbufferedOpSpec 2000 (1/50)
-/-- Fiber in `[0, 2000]`, portions `±5%`, no guardbands (the statutory profile of the sheet). -/
+/-- Fiber in `[0, 2000]`, portions `±5%`, no guardbands (the unbuffered Sphere 2018 planning
+    profile of the sheet). -/
 def op5 : BioOpSpec := unbufferedOpSpec 2000 (1/20)
 /-- Fiber in `[0, 2000]`, portions `±10%`, no guardbands. -/
 def op10 : BioOpSpec := unbufferedOpSpec 2000 (1/10)
@@ -5624,7 +5776,18 @@ theorem op_scale_deployable :
 /-! ## 9. Guardbanded 0.1 kg-grid 1,000-person-day depot sheet -/
 
 /-- Designated guardbanded depot sheet (kg, @@sheet_total@@ kg in all): $@@sheet_float@@
-    per person-day. -/
+    per person-day.
+
+    **Headroom (one uncertainty axis at a time, Gate 3 `P81-05`).** Against the guarded profile
+    (`defaultBioOpSpec`) the sheet survives portions up to `±679/13571` (≈ ±5.003316%, DON
+    ceiling binds) and depot tolerances up to `609883/607602 τ` (≈ 1.003754×; the row 3 protein
+    share binds, ≈ 4.84 g oil per batch of slack). Against the unbuffered Sphere 2018 planning
+    profile (`op5`) it survives portions up to `±1371029/22371029` (≈ ±6.128592%) and tolerances
+    up to `7288245/2238694 τ` (≈ 3.255579×; energy binds). The narrow guarded slack is expected
+    at a guardbanded LP corner; the purchased margin is the gap to the unbuffered planning
+    profile. All of it rests on homogeneous batch mixing (premix and portion uniformity must be
+    verified physically before field use). Exact boundary checks live in
+    `Phase8_1Regressions.Phase8_1Gate3`. -/
 def opGuardDepotSheet : List Rat := @@sheet@@
 
 theorem op_depot_generic_verified :
@@ -5641,8 +5804,8 @@ theorem op_depot_cost :
   decide +kernel
 theorem op_depot_total : vsum 7 (Vec.ofList opGuardDepotSheet) = @@sheet_total@@ := by
   decide +kernel
-/-- Worst-corner slacks of the guardbanded sheet against the **unbuffered** statutory profile
-    (`op5`: Sphere 2018, fiber in `[0, 2000]`, `±5%` portions) on rows
+/-- Worst-corner slacks of the guardbanded sheet against the **unbuffered** Sphere 2018 planning
+    profile (`op5`: Sphere 2018, fiber in `[0, 2000]`, `±5%` portions) on rows
     `@@slack_rows@@` (energy, protein share, fat share, lysine, vitamin A, DON, cornmeal cap,
     lentil cap). -/
 theorem op_depot_unbuffered_slacks :
@@ -5669,8 +5832,12 @@ theorem op_guard_depot_sound :
 /-! ## Frozen guardbanded depot sheet (Tier 3): `Lsphere`, `resilientCaps`, `defaultBioOpSpec`,
 `stocks7`, `resilientDepot` -/
 
-/-- Tier 3: certifies **any** valid 0.1 kg-grid sheet over the frozen `stocks7`; it is not
-    equality to the single vector `opGuardDepotSheet`. -/
+/-- Tier 3: certifies **any** valid 0.1 kg-grid sheet over this module's `stocks7`; it is not
+    equality to the single vector `opGuardDepotSheet`. `stocks7` is frozen only when this module
+    was emitted from `data/biosecurity_ration_stocks.csv` (see the banner); in a custom-emitted
+    module it binds the caller's stocks. Names are trimmed of ASCII whitespace only
+    (`bioTrimName`, kept reducible for the kernel); Unicode name hygiene is enforced at CSV
+    ingestion (`validate_bio_csv`), not on direct records. -/
 def checkFrozenOpDepotSheet (masses : List Rat) : Bool :=
   decide (masses.length = 7) &&
     checkDesignatedOpDepotBatch Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot masses

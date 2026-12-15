@@ -12,8 +12,11 @@ every Phase 1–8 definition and benchmark untouched.
 
 Three simultaneous operational extensions, each reduced to a linear row (no bilinearity):
 
-* **Universal fiber energy** `e_fib ∈ [0, fibMax]` kcal per kg of fiber (default `2000`, the
-  2 kcal/g of FAO Food and Nutrition Paper 77). Because every admissible lot has `0 ≤ fiber`,
+* **Universal fiber energy** `e_fib ∈ [0, fibMax]` kcal per kg of fiber (default `2000`, FAO
+  Food and Nutrition Paper 77 Ch. 3's general 2.0 kcal/g (8 kJ/g) factor, derived from an
+  assumed 70% fermentability; a modeling band, not an empirical ceiling for every fiber). The
+  carbohydrate coordinate is available carbohydrate as separated in FNP 77 Ch. 2, not total
+  carbohydrate by difference. Because every admissible lot has `0 ≤ fiber`,
   energy is smallest at `e_fib = 0` (row 2) and the protein and fat energy-share margins are
   smallest at `e_fib = fibMax` (rows 3–4): `bioOp_fiber_kcal_mono`, `bioOp_fiber_prot_mono`,
   `bioOp_fiber_fat_mono`.
@@ -36,7 +39,11 @@ Phase 8 three-tier pattern (generic / designated / frozen in the generated witne
 
 **Trusted computing base (outside what is proved).** Portion scaling assumes **homogeneous
 batch mixing**: every portion is `α / P` of the same blend, so single-scoop segregation or
-demixing of dense premix and light flour is not modeled. All Phase 8 exclusions are retained:
+demixing of dense premix and light flour is not modeled; premix and portion uniformity must be
+verified physically before field use (the guarded sheet's headroom is documented in the
+generated Phase 8.1 witness module). The limit profiles (e.g. Sphere Handbook 2018) are humanitarian
+planning targets, not statutes or individual clinical standards. All Phase 8 exclusions are
+retained:
 supplier COA honesty and bulk mycotoxin sampling variance (FAO sampling review, ch. 5),
 acetylated / modified DON, DIAAS / PDCAAS, cooking losses and water safety, water activity and
 shelf life, micronutrients beyond vitamin A, non-`60 kg` sub-populations, and depot scoop errors
@@ -99,7 +106,7 @@ structure BioOpSpec where
 /-- Default: fiber at `0–2 kcal/g`, portions `±5%`, `defaultBioMargins`. -/
 def defaultBioOpSpec : BioOpSpec := ⟨2000, 1/20, defaultBioMargins⟩
 
-/-- The statutory spec at a given fiber range and portion band, with no guardbands. -/
+/-- The unbuffered project profile at a given fiber range and portion band (no guardbands). -/
 def unbufferedOpSpec (fibMax deltaP : Rat) : BioOpSpec := ⟨fibMax, deltaP, zeroBioMargins⟩
 
 def checkBioOpSpecValid (op : BioOpSpec) : Bool :=
@@ -187,7 +194,11 @@ theorem tightenBioOpLimits_valid {lim : BioLimits} {caps : List Rat} {op : BioOp
 /-- Compliance of one recipient's portion `α / P` of a homogeneously mixed batch whose per
     person-day mean is `b`, realized by proximate lots `r` and traces `lys vitA afl don`, with
     fiber counted at `eFib` kcal/kg. Absolute daily amounts scale by `α`; the two energy shares,
-    moisture and the stock caps (batch level, buffered) do not. -/
+    moisture and the stock caps (batch level, buffered) do not.
+
+    Raw predicate: the realization premises are part of `BioOpSlabCompliant`, not of this
+    proposition. A standalone caller must supply `RealizesBio b r` (and the `RealizesTr` facts it
+    lists) and `checkBioOpValid`; every end-to-end soundness theorem already discharges them. -/
 def BioPortionCompliant (lim : BioLimits) (caps : List Rat) (op : BioOpSpec) (b : BioRation)
     (r : List BioComp) (lys vitA afl don : List Rat) (eFib α : Rat) : Prop :=
   BioWeightsNonneg b ∧ (∀ l ∈ b, checkBioCommodityValid lim l.1 = true) ∧
@@ -211,7 +222,12 @@ def BioPortionCompliant (lim : BioLimits) (caps : List Rat) (op : BioOpSpec) (b 
 
 /-- **Universal operational compliance:** every residual-closed lot, every admissible trace
     concentration, every fiber energy factor `eFib ∈ [0, fibMax]` and every portion
-    `α ∈ [1 - δ_p, 1 + δ_p]`. -/
+    `α ∈ [1 - δ_p, 1 + δ_p]`.
+
+    Raw predicate: it is vacuous for an invalid spec (e.g. `fibMax < 0`, where no `eFib` exists),
+    so a standalone caller must also establish `checkBioOpValid lim caps op = true`, as every
+    end-to-end soundness theorem (`evaluateBioOp_verified_sound`, `checkBioOpSlabOptimal_sound`,
+    `checkBioOpDepotBatch_sound`) does. -/
 def BioOpSlabCompliant (lim : BioLimits) (caps : List Rat) (op : BioOpSpec) (b : BioRation) :
     Prop :=
   ∀ r lys vitA afl don eFib α, RealizesBio b r → RealizesTr (·.lysine) b lys →
@@ -509,7 +525,7 @@ theorem bioOp_margins_monotone {lim : BioLimits} {caps : List Rat} {op op2 : Bio
     (hle : op2.Le op) (h : BioOpSlabCompliant lim caps op b) : BioOpSlabCompliant lim caps op2 b :=
   tightenBioOpLimits_monotone hlim hop hle h
 
-/-- A guardbanded ration also meets the **statutory** (unbuffered) spec on the same fiber range
+/-- A guardbanded ration also meets the **unbuffered project profile** on the same fiber range
     and portion band. -/
 theorem bioOp_unbuffered_of {lim : BioLimits} {caps : List Rat} {op : BioOpSpec} {b : BioRation}
     (hlim : checkBioLimitsValid lim = true) (hop : checkBioOpSpecValid op = true)
@@ -987,6 +1003,9 @@ theorem resilientDepot_values :
     resilientDepot.batchPersons = 1000 ∧
     resilientDepot.taus = [1/1000, 1/1000, 1/1000, 1/5000, 0, 1/50000, 1/5000] := ⟨rfl, rfl⟩
 
+/-- Tier 2. Names are trimmed of ASCII whitespace only (`bioTrimName`, kept reducible for the
+    kernel), so a direct record with a Unicode-blank name (e.g. U+00A0) is not rejected here;
+    Unicode name hygiene is enforced at CSV ingestion (`validate_bio_csv`). -/
 def checkDesignatedOpDepotBatch (lim : BioLimits) (caps : List Rat) (op : BioOpSpec)
     (ss : List BioCommodity) (depot : BioDepotSpec) (masses : List Rat) : Bool :=
   isDesignatedSphere2018Limits lim && isDesignatedOpCaps caps && isDesignatedOpDepot depot &&
