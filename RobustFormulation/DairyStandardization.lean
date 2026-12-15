@@ -17,6 +17,19 @@ only `SlabCore` and `Checker` (for `Interval`, `Verdict`, the certificate checke
   4 NFDM ceiling, 5–6 milkfat band, 7 MSNF floor, 8–9 total-solids band).
 * Coriolis silo metering (`DairyScaleSpec`) and 1 kg-grid silo batch sheets, with Phase 5 Gate 3
   input validation built in from day 1.
+* Three verification tiers for silo sheets (Phase 6 Gate 3, P6-01/P6-05a): generic
+  `evaluateDairyBatch` (any limits, scale, split lots); designated `evaluateDesignatedDairyBatch`
+  (bound to `defaultDairyLimits`, `defaultDairyScale`, the canonical role order, distinct trimmed
+  names, the 1 kg grid and the closed NFDM chute); and the frozen benchmark wrapper
+  `evaluateFrozenDairySiloSheet` in `Phase6Witnesses` (also bound to `streams5`).
+
+**Trusted computing base (outside what is proved here).** Supplier stream identity and origin
+(that a lot tagged cream really is cream from a permitted dairy source, 21 CFR 131.110(a)) and
+honest, calibrated COA intervals are trusted inputs; `checkDairyRolePlausible` only rejects
+metadata that contradicts 21 CFR 131.125(a). Analytical lab variance and AOAC methods (131.110(d))
+are excluded. The 1 kg setpoint grid is a sheet property: real flow-meter delivery accuracy,
+density / temperature conversion and calibration drift outside the declared `± B τ j` box are
+not modeled (P6-05b). Soundness covers the silo composition, not the finished packaged milk.
 
 Names carry a `dairy` / `d` prefix so the module coexists with the sausage namespace.
 -/
@@ -59,7 +72,7 @@ structure DairyLimits where
   maxTotalSolids : Rat
   minRawMilk : Rat
   maxNFDM : Rat
-  deriving Repr
+  deriving Repr, DecidableEq
 
 /-- Modeled baseline limits.
 
@@ -370,8 +383,24 @@ def checkDairyLimitsValid (lim : DairyLimits) : Bool :=
   unit lim.maxTotalSolids && unit lim.minRawMilk && unit lim.maxNFDM &&
   decide (lim.minFat ≤ lim.maxFat) && decide (lim.minTotalSolids ≤ lim.maxTotalSolids)
 
-/-- Non-negative weight and cost, unit COA intervals, and a valid (non-empty) equality slab. -/
+/-- Stream name with leading and trailing ASCII whitespace (`Char.isWhitespace`: space, tab,
+    CR, LF) removed, as a character list. `String.trimAscii` is not used because the kernel
+    cannot reduce the byte-array string representation; `String.toList` reduces. -/
+def dairyTrimName (n : String) : List Char :=
+  ((n.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
+
+/-- Role plausibility from the CFR only (P6-02b): nonfat dry milk carries at most 5% moisture
+    (21 CFR 131.125(a)); the same ceiling is applied to dry whole milk. No other role gets an
+    invented bound; stream origin stays a trusted input. -/
+def checkDairyRolePlausible (s : DairyStream) : Bool :=
+  match s.role with
+  | .nfdm | .dryWholeMilk => decide (s.water.hi ≤ 1/20)
+  | _ => true
+
+/-- Non-blank trimmed name, CFR role plausibility, non-negative weight and cost, unit COA
+    intervals, and a valid (non-empty) equality slab. -/
 def checkDairyLineValid (l : DairyStream × Rat) : Bool :=
+  dairyTrimName l.1.name != [] && checkDairyRolePlausible l.1 &&
   decide (0 ≤ l.2) && decide (0 ≤ l.1.costPerKg) && checkUnitInterval l.1.fat &&
   checkUnitInterval l.1.msnf && checkUnitInterval l.1.water && checkSlabBoxValid l.1.toSlabBox
 
@@ -379,9 +408,11 @@ def dairySameMeta (a c : DairyStream) : Bool :=
   a.role == c.role && decide (a.fat = c.fat) && decide (a.msnf = c.msnf) &&
   decide (a.water = c.water) && decide (a.costPerKg = c.costPerKg)
 
-/-- Lines sharing a name agree on role, all intervals and cost (consistent splits allowed). -/
+/-- Lines sharing a trimmed name agree on role, all intervals and cost (consistent splits
+    allowed); `"raw_milk"` and `"raw_milk "` are the same name (P6-07). -/
 def checkDairyDuplicatesConsistent (b : DairyBlend) : Bool :=
-  b.all fun l1 => b.all fun l2 => l1.1.name != l2.1.name || dairySameMeta l1.1 l2.1
+  b.all fun l1 => b.all fun l2 =>
+    dairyTrimName l1.1.name != dairyTrimName l2.1.name || dairySameMeta l1.1 l2.1
 
 def checkDairyBlendValid (lim : DairyLimits) (b : DairyBlend) : Bool :=
   checkDairyLimitsValid lim && b.all checkDairyLineValid && checkDairyDuplicatesConsistent b &&
@@ -393,7 +424,7 @@ theorem checkDairyBlendValid_weights {lim : DairyLimits} {b : DairyBlend}
   refine ⟨fun l hl => ?_, h.2⟩
   have := h.1.1.2 l hl
   simp only [checkDairyLineValid, Bool.and_eq_true, decide_eq_true_eq] at this
-  exact this.1.1.1.1.1
+  exact this.1.1.1.1.1.2
 
 def dairyCompOfVec (v : Nat → Rat) : DairyComp := ⟨v 0, v 1, v 2⟩
 
@@ -808,7 +839,7 @@ theorem checkDairySlabPoR_sound {lim : DairyLimits} {ss : List DairyStream}
 structure DairyScaleSpec where
   batchMassKg : Rat
   taus : List Rat
-  deriving Repr
+  deriving Repr, DecidableEq
 
 /-- 10,000 kg silo: ±10 kg raw milk and raw skim, ±2 kg cream and condensed skim, 0 kg on the
     closed, unused NFDM chute (order: raw milk, skim, cream, condensed skim, NFDM). -/
@@ -1038,36 +1069,87 @@ def checkDairyOnGrid (gridDen : Nat) (masses : List Rat) : Bool :=
 def isDesignatedDairyScale (scale : DairyScaleSpec) : Bool :=
   decide (scale.batchMassKg = 10000) && decide (scale.taus = defaultDairyScale.taus)
 
+/-- The caller's limits are exactly the modeled baseline (P6-01). -/
+def isDesignatedDairyLimits (lim : DairyLimits) : Bool := decide (lim = defaultDairyLimits)
+
+/-- The canonical meter assignment: raw milk, skim, cream, condensed skim, NFDM. -/
+def canonicalDairyRoles : List DairyRole := [.rawMilk, .skimMilk, .cream, .condensedSkim, .nfdm]
+
+def isCanonicalDairyRoles (ss : List DairyStream) : Bool :=
+  decide (ss.map (·.role) = canonicalDairyRoles)
+
+def dairyNodup : List (List Char) → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && dairyNodup xs
+
+/-- Every trimmed name is non-blank and no two positions share a trimmed name. -/
+def checkDairyNamesTrimmedDistinct (ss : List DairyStream) : Bool :=
+  let ns := ss.map (fun s => dairyTrimName s.name)
+  ns.all (· != []) && dairyNodup ns
+
+theorem isDesignatedDairyLimits_sound {lim : DairyLimits} (h : isDesignatedDairyLimits lim = true) :
+    lim = defaultDairyLimits := of_decide_eq_true h
+
+theorem isCanonicalDairyRoles_length {ss : List DairyStream}
+    (h : isCanonicalDairyRoles ss = true) : ss.length = 5 := by
+  have h' := congrArg List.length (of_decide_eq_true h)
+  simpa [canonicalDairyRoles] using h'
+
+/-- The NFDM chute of the designated scale has zero metering tolerance. -/
+theorem defaultDairyScale_nfdm_zero : Vec.ofList defaultDairyScale.taus 4 = 0 := by decide +kernel
+
 theorem defaultDairyScale_values :
     defaultDairyScale.batchMassKg = 10000 ∧
     defaultDairyScale.taus = [1/1000, 1/1000, 2/10000, 2/10000, 0] := ⟨rfl, rfl⟩
 
-/-- Designated silo sheet: `defaultDairyScale`, five streams, whole-kg masses, `checkDairyBatch`. -/
+/-- Designated silo sheet (P6-01, P6-05a): `defaultDairyLimits`, `defaultDairyScale`, the
+    canonical role order, distinct non-blank trimmed names, whole-kg masses, the closed NFDM
+    chute (`masses[4] = 0`, matching its zero tolerance), and `checkDairyBatch`. Positive NFDM
+    dosing must use the generic `evaluateDairyBatch` with a positive `τ 4`. -/
 def checkDesignatedDairyBatch (lim : DairyLimits) (ss : List DairyStream)
     (scale : DairyScaleSpec) (masses : List Rat) : Bool :=
-  isDesignatedDairyScale scale && decide (ss.length = 5) && checkDairyOnGrid 1 masses &&
-  checkDairyBatch lim ss scale masses
+  isDesignatedDairyLimits lim && isDesignatedDairyScale scale && isCanonicalDairyRoles ss &&
+  checkDairyNamesTrimmedDistinct ss && checkDairyOnGrid 1 masses &&
+  decide (Vec.ofList masses 4 = 0) && checkDairyBatch lim ss scale masses
 
+/-- `.invalid` whenever an input or any designation precondition fails. -/
 def evaluateDesignatedDairyBatch (lim : DairyLimits) (ss : List DairyStream)
     (scale : DairyScaleSpec) (masses : List Rat) : Verdict :=
-  if !checkDairyBatchInputsValid lim ss scale masses || !checkDairyOnGrid 1 masses ||
-      !isDesignatedDairyScale scale || !decide (ss.length = 5) then .invalid
+  if !checkDairyBatchInputsValid lim ss scale masses || !isDesignatedDairyLimits lim ||
+      !isDesignatedDairyScale scale || !isCanonicalDairyRoles ss ||
+      !checkDairyNamesTrimmedDistinct ss || !checkDairyOnGrid 1 masses ||
+      Vec.ofList masses 4 != 0 then .invalid
   else if checkDesignatedDairyBatch lim ss scale masses then .verified
   else .indeterminate
 
 theorem checkDesignatedDairyBatch_sound {lim : DairyLimits} {ss : List DairyStream}
     {scale : DairyScaleSpec} {masses : List Rat}
     (h : checkDesignatedDairyBatch lim ss scale masses = true) :
-    scale.batchMassKg = 10000 ∧ scale.taus = defaultDairyScale.taus ∧ ss.length = 5 ∧
-    checkDairyOnGrid 1 masses = true ∧
+    lim = defaultDairyLimits ∧ scale.batchMassKg = 10000 ∧ scale.taus = defaultDairyScale.taus ∧
+    isCanonicalDairyRoles ss = true ∧ ss.length = 5 ∧ checkDairyNamesTrimmedDistinct ss = true ∧
+    checkDairyOnGrid 1 masses = true ∧ Vec.ofList masses 4 = 0 ∧
     ∀ m : Vec, (∀ j < ss.length, 0 ≤ m j ∧
         Vec.ofList masses j - scale.batchMassKg * Vec.ofList scale.taus j ≤ m j ∧
         m j ≤ Vec.ofList masses j + scale.batchMassKg * Vec.ofList scale.taus j) →
       DairySlabCompliant lim (dairyBlendOf ss (fun j => m j / vsum ss.length m)) := by
-  simp only [checkDesignatedDairyBatch, isDesignatedDairyScale, Bool.and_eq_true,
-    decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨hB, hτ⟩, hlen⟩, hgrid⟩, hb⟩ := h
-  exact ⟨hB, hτ, hlen, hgrid, checkDairyBatch_sound hb⟩
+  simp only [checkDesignatedDairyBatch, Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨hL, hS⟩, hR⟩, hN⟩, hgrid⟩, h4⟩, hb⟩ := h
+  simp only [isDesignatedDairyScale, Bool.and_eq_true, decide_eq_true_eq] at hS
+  exact ⟨isDesignatedDairyLimits_sound hL, hS.1, hS.2, hR, isCanonicalDairyRoles_length hR, hN,
+    hgrid, of_decide_eq_true h4, checkDairyBatch_sound hb⟩
+
+theorem checkDairyBatch_length {lim : DairyLimits} {ss : List DairyStream}
+    {scale : DairyScaleSpec} {masses : List Rat} (h : checkDairyBatch lim ss scale masses = true) :
+    masses.length = ss.length := by
+  simp only [checkDairyBatch, checkDairyBatchInputsValid, Bool.and_eq_true, beq_iff_eq] at h
+  exact h.1.1.1.1.1.1
+
+theorem checkDesignatedDairyBatch_length {lim : DairyLimits} {ss : List DairyStream}
+    {scale : DairyScaleSpec} {masses : List Rat}
+    (h : checkDesignatedDairyBatch lim ss scale masses = true) : masses.length = 5 := by
+  have hs := checkDesignatedDairyBatch_sound h
+  simp only [checkDesignatedDairyBatch, Bool.and_eq_true] at h
+  rw [checkDairyBatch_length h.2, hs.2.2.2.2.1]
 
 theorem evaluateDesignatedDairyBatch_verified_sound {lim : DairyLimits} {ss : List DairyStream}
     {scale : DairyScaleSpec} {masses : List Rat}

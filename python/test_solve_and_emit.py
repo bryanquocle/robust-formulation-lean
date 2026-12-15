@@ -6,6 +6,7 @@ Solver tests are skipped when scipy/numpy are unavailable."""
 from __future__ import annotations
 
 import csv
+import decimal
 import sys
 import tempfile
 import unittest
@@ -675,7 +676,7 @@ class Phase6Ingestion(unittest.TestCase):
     def setUpClass(cls):
         cls.S = se.load_dairy_streams(DAIRY_CSV)
         cls.L = se.DEFAULT_DAIRY_LIMITS
-        cls.T = se.DEFAULT_DAIRY_TAUS
+        cls.T = list(se.DEFAULT_DAIRY_TAUS)
 
     def test_csv_loads(self):
         self.assertEqual([s.name for s in self.S],
@@ -710,7 +711,7 @@ class Phase6Ingestion(unittest.TestCase):
         self.assertTrue(se.dairy_duplicates_consistent(self.S + [self.S[0]]))
 
     def test_silo_sheet_and_rejections(self):
-        L, S, T, B = self.L, self.S, self.T, se.SILO_SHEET
+        L, S, T, B = self.L, self.S, self.T, list(se.SILO_SHEET)
         self.assertTrue(se.check_designated_dairy_batch(L, S, B))
         self.assertEqual(sum(B), 10000)
         off = [Fraction("9387.5"), Fraction("581.5"), 5, 26, 0]
@@ -741,7 +742,7 @@ class Phase6Ingestion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 se.build_dairy_scale_lp(lim, ss, taus)
             with self.assertRaises(ValueError):
-                se.dairy_batch_failures(lim, ss, se.SILO_SHEET + [0] * (len(ss) - 5), taus)
+                se.dairy_batch_failures(lim, ss, list(se.SILO_SHEET) + [0] * (len(ss) - 5), taus)
 
     def test_case_b_lot_mass_closed(self):
         for s in self.S:
@@ -811,6 +812,178 @@ class Phase6Pipeline(unittest.TestCase):
             fn(b)
             self.assertEqual(a.read_bytes(), b.read_bytes(), name)
             self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
+
+
+class Phase6Gate3(unittest.TestCase):
+    """audits/phase-6/Phase6-Claude-Remediation.md Track B2 (Python side)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = se.load_dairy_streams(DAIRY_CSV)
+        cls.L = se.DEFAULT_DAIRY_LIMITS
+        cls.B = list(se.SILO_SHEET)
+
+    def last(self, s):
+        return self.S[:4] + [s]
+
+    # P6-01 -----------------------------------------------------------------
+    def test_p601_designation_binds_everything(self):
+        L, S = self.L, self.S
+        raw, skim, cream, conc, powder = S
+        permuted = [raw, skim, powder, conc, cream]
+        relaxed = replace(L, min_fat=Fraction(32, 1000), min_ts=Fraction(119, 1000))
+        split = [9387, 482, 5, 26, 100]
+        bad = {
+            "permuted a": (L, permuted, [9280, 667, 0, 40, 13]),
+            "permuted b": (L, permuted, [9206, 747, 10, 18, 19]),
+            "duplicate skim slot 5": (L, self.last(skim), split),
+            "trailing-space alias": (L, self.last(replace(skim, name="raw_milk ")), split),
+            "relaxed limits": (relaxed, S, self.B),
+        }
+        for name, (lim, ss, m) in bad.items():
+            self.assertFalse(se.check_designated_dairy_batch(lim, ss, m), name)
+        # Tier 1 stays generic.
+        self.assertTrue(se.check_dairy_batch(relaxed, S, self.B))
+        self.assertTrue(se.check_dairy_batch(L, permuted, [9280, 667, 0, 40, 13]))
+        self.assertTrue(se.check_designated_dairy_batch(L, S, self.B))
+
+    def test_p601_frozen_tier(self):
+        S = self.S
+        self.assertEqual(tuple(S), se.FROZEN_DAIRY_STREAMS)
+        self.assertTrue(se.check_frozen_dairy_silo_sheet(S, se.SILO_SHEET))
+        # A substituted cream (same intervals, different supplier price) passes the designated
+        # tier but cannot impersonate the frozen benchmark.
+        swapped = S[:2] + [replace(S[2], cost=Fraction(1))] + S[3:]
+        self.assertTrue(se.check_designated_dairy_batch(self.L, swapped, self.B))
+        self.assertFalse(se.check_frozen_dairy_silo_sheet(swapped, self.B))
+        narrowed = S[:2] + [replace(S[2], fat=(Fraction(40, 100), Fraction(41, 100)))] + S[3:]
+        self.assertFalse(se.check_frozen_dairy_silo_sheet(narrowed, self.B))
+        self.assertFalse(se.check_frozen_dairy_silo_sheet(S, [9387, 582, 5, 25, 1]))
+        self.assertFalse(se.check_frozen_dairy_silo_sheet(S, self.B[:4]))
+
+    # P6-02 -----------------------------------------------------------------
+    def test_p602_unknown_and_implausible_roles(self):
+        L, S = self.L, self.S
+        diluted = [9387, 562, 5, 36, 10]
+        streams = {"unknown addedWater": replace(se.ADDED_WATER, role="addedWater"),
+                   "unknown whey": replace(S[4], role="whey"),
+                   "wetPowder": replace(se.ADDED_WATER, role="nfdm"),
+                   "6% NFDM": replace(S[4], water=(Fraction(3, 100), Fraction(6, 100)))}
+        taus = list(se.DEFAULT_DAIRY_TAUS)
+        for name, s in streams.items():
+            ss = self.last(s)
+            self.assertFalse(se.dairy_line_valid(s), name)
+            self.assertFalse(se.check_dairy_batch(L, ss, diluted), name)
+            self.assertFalse(se.check_designated_dairy_batch(L, ss, diluted), name)
+            for fn in (lambda: se.build_dairy_lp(L, ss), lambda: se.build_dairy_lp(L, ss, box=True),
+                       lambda: se.build_dairy_scale_lp(L, ss, taus),
+                       lambda: se.dairy_batch_failures(L, ss, diluted)):
+                with self.assertRaises(ValueError, msg=name):
+                    fn()
+        self.assertTrue(se.dairy_line_valid(se.ADDED_WATER))
+        self.assertTrue(all(se.dairy_role_plausible(s) for s in S))
+        d_lp = se.build_dairy_lp(L, S + [se.ADDED_WATER])
+        lhs = se.mat_vec(d_lp.A, list(se.CASE_D_DAIRY))
+        self.assertEqual([i for i in range(se.DAIRY_M) if lhs[i] < d_lp.b[i]], [2, 3, 4])
+
+    # P6-03 / P6-G01 ----------------------------------------------------------
+    def test_p603_constants_immutable(self):
+        for const in (se.DEFAULT_DAIRY_TAUS, se.SILO_SHEET, se.CASE_D_DAIRY):
+            self.assertIsInstance(const, tuple)
+            with self.assertRaises(TypeError):
+                const[0] = Fraction(0)
+            with self.assertRaises(TypeError):
+                const[:] = [Fraction(0)] * len(const)
+        for mapping in (se.DAIRY_K, se.DAIRY_ROLES):
+            with self.assertRaises(TypeError):
+                mapping["fat"] = "x"
+            with self.assertRaises(TypeError):
+                del mapping[next(iter(mapping))]
+        with self.assertRaises(TypeError):
+            se.DAIRY_K["fat"][0] = Fraction(0)
+
+    def test_p603_zero_taus_and_caller_copies(self):
+        L, S = self.L, self.S
+        risky = [9386, 583, 5, 26, 0]
+        self.assertFalse(se.check_designated_dairy_batch(L, S, risky, [0] * 5))
+        self.assertTrue(se.check_dairy_batch(L, S, risky, [0] * 5))
+        for _ in range(3):
+            copy = list(se.DEFAULT_DAIRY_TAUS)
+            copy[:] = [Fraction(0)] * 5
+            masses = list(risky)
+            self.assertFalse(se.check_designated_dairy_batch(L, S, masses))
+            self.assertEqual(masses, risky)
+        self.assertTrue(se.check_designated_dairy_batch(L, S, se.SILO_SHEET))
+
+    # P6-04 / P6-G02 ----------------------------------------------------------
+    def test_p604_exact_fractions_any_precision(self):
+        tiny = "0.0370000000000000000000000000001"
+        under = "0.0369999999999999999999999999999"
+
+        def nominal(v):
+            return set_field(0, "fat_nom", v)
+
+        def point(rows):
+            for f, v in (("fat", tiny), ("msnf", "0.0865"), ("water", "0.8765")):
+                rows[0][f"{f}_min"] = rows[0][f"{f}_nom"] = rows[0][f"{f}_max"] = v
+            return rows
+
+        def touch(rows):  # singleton at the upper corner: sum(max) == 1
+            for f in ("fat", "msnf", "water"):
+                rows[0][f"{f}_min"], rows[0][f"{f}_max"] = "0", rows[0][f"{f}_nom"]
+            return rows
+
+        def corner(rows):  # sum(min) == 1
+            for f in ("fat", "msnf", "water"):
+                rows[0][f"{f}_min"] = rows[0][f"{f}_nom"]
+            return rows
+        bad = [write_dairy_variant(e) for e in (nominal(tiny), nominal(under), point,
+                                                nominal("0.0371"))]
+        good = [write_dairy_variant(e) for e in (touch, corner)]
+        for prec in (4, 28, 50):
+            with decimal.localcontext() as ctx:
+                ctx.prec = prec
+                for path in bad:
+                    with self.assertRaises(ValueError, msg=f"prec={prec} {path.name}"):
+                        se.validate_dairy_csv(path)
+                for path in good:
+                    se.validate_dairy_csv(path)
+
+    # P6-05a ------------------------------------------------------------------
+    def test_p605_closed_chute(self):
+        L, S = self.L, self.S
+        open_chute = [9387, 582, 5, 25, 1]
+        one_kg = list(se.DEFAULT_DAIRY_TAUS[:4]) + [Fraction(1, 10000)]
+        self.assertFalse(se.check_designated_dairy_batch(L, S, open_chute))
+        self.assertFalse(se.check_frozen_dairy_silo_sheet(S, open_chute))
+        self.assertEqual(se.dairy_batch_failures(L, S, open_chute, one_kg), [5, 6, 8])
+
+    # P6-07 -------------------------------------------------------------------
+    def test_p607_identifier_grammar(self):
+        for bad in ("raw\\x5fmilk", 'raw"milk', " raw_milk", "raw_milk ", "raw\nmilk",
+                    "raw\x01milk", "raw\x7fmilk", ""):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.validate_dairy_csv(write_dairy_variant(set_field(0, "stream", bad)))
+
+        def nfc(rows):
+            rows[0]["stream"], rows[1]["stream"] = "caf\u00e9", "cafe\u0301"
+            return rows
+        with self.assertRaises(ValueError):
+            se.validate_dairy_csv(write_dairy_variant(nfc))
+
+    def test_p607_lean_str_and_trimmed_duplicates(self):
+        self.assertEqual(se.lean_str("raw\\x5fmilk"), r'"raw\\x5fmilk"')
+        self.assertEqual(se.lean_str('a"b\n\t\x01\x7f\u00e9\u0101'),
+                         r'"a\"b\n\t\x01\x7f\xe9\u0101"')
+        s = replace(self.S[0], name='raw"\\milk')
+        self.assertIn(r'"raw\"\\milk"', se.lean_dairy(s))
+        raw = self.S[0]
+        self.assertFalse(se.dairy_duplicates_consistent([raw, replace(raw, name="raw_milk ",
+                                                                      cost=Fraction(1, 10))]))
+        self.assertTrue(se.dairy_duplicates_consistent([raw, replace(raw, name="raw_milk\t")]))
+        self.assertFalse(se.dairy_line_valid(replace(raw, name=" \t ")))
+        self.assertTrue(se.dairy_names_trimmed_distinct(self.S))
+        self.assertFalse(se.dairy_names_trimmed_distinct([raw, replace(raw, name=" raw_milk")]))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,9 @@
 -- added water) plus house specs (milkfat <= 3.75%, total solids 12.00-12.90%, raw milk >= 50%,
 -- NFDM <= 3%). Excluded: pasteurization, vitamins A/D (131.110(b)), characterizing flavors
 -- (131.110(c)), AOAC methods (131.110(d)) and labeling (131.110(e)). COA intervals in
--- data/dairy_streams.csv are synthetic benchmark assumptions, not supplier claims.
+-- data/dairy_streams.csv are synthetic benchmark assumptions, not supplier claims. Trusted, not
+-- proved: supplier stream identity and origin (131.110(a)), honest calibrated COA intervals, lab
+-- assay variance (131.110(d)) and real flow-meter delivery versus the 1 kg setpoint grid.
 -- HiGHS only chooses a basis; exact rational certificates are rebuilt in Python and re-checked
 -- by the kernel. Units: USD per kg of standardized milk; silo sheets in kg.
 import RobustFormulation.DairyStandardization
@@ -135,13 +137,47 @@ theorem silo_exact_domain :
   decide +kernel
 
 /-- Every metering within ±10 kg (raw milk, skim) / ±2 kg (cream, condensed skim) / 0 kg (NFDM)
-    of the sheet, with every mass-closed lot in its COA box, meets the modeled baseline. -/
+    of the sheet, with every mass-closed lot in its COA box, meets the modeled baseline. The
+    worst-case milkfat margin is 0.5 g of fat in 10,000 kg (`650001/20000000` vs `13/400`), so
+    delivery outside the declared box (for example 2 g less cream) can fail; meter calibration,
+    density conversion and process variation are trusted, not modeled. This is the silo
+    composition, not the finished packaged milk assayed under 21 CFR 131.110(a),(d). -/
 theorem silo_sound :
     ∀ m : Vec, (∀ j < streams5.length, 0 ≤ m j ∧
         Vec.ofList siloSheet j - defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j ≤ m j ∧
         m j ≤ Vec.ofList siloSheet j + defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j) →
       DairySlabCompliant Ldairy (dairyBlendOf streams5 (fun j => m j / vsum streams5.length m)) :=
-  (checkDesignatedDairyBatch_sound (evaluateDesignatedDairyBatch_verified_sound silo_verified)).2.2.2.2
+  (checkDesignatedDairyBatch_sound (evaluateDesignatedDairyBatch_verified_sound silo_verified)).2.2.2.2.2.2.2.2
+
+/-! ## Frozen silo sheet (P6-01 Tier 3): bound to `Ldairy`, `streams5`, `defaultDairyScale` -/
+
+/-- Only the frozen benchmark streams and limits, on the designated scale, the 1 kg grid and the
+    closed NFDM chute; ingredient identity behind `streams5` remains a trusted input. -/
+def checkFrozenDairySiloSheet (masses : List Rat) : Bool :=
+  decide (masses.length = 5) && checkDesignatedDairyBatch Ldairy streams5 defaultDairyScale masses
+
+def evaluateFrozenDairySiloSheet (masses : List Rat) : Verdict :=
+  evaluateDesignatedDairyBatch Ldairy streams5 defaultDairyScale masses
+
+theorem frozen_silo_verified : evaluateFrozenDairySiloSheet siloSheet = .verified := by
+  decide +kernel
+
+theorem checkFrozenDairySiloSheet_sound {masses : List Rat}
+    (h : checkFrozenDairySiloSheet masses = true) :
+    masses.length = 5 ∧ Vec.ofList masses 4 = 0 ∧ checkDairyOnGrid 1 masses = true ∧
+    ∀ m : Vec, (∀ j < streams5.length, 0 ≤ m j ∧
+        Vec.ofList masses j - defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + defaultDairyScale.batchMassKg * Vec.ofList defaultDairyScale.taus j) →
+      DairySlabCompliant Ldairy (dairyBlendOf streams5 (fun j => m j / vsum streams5.length m)) := by
+  simp only [checkFrozenDairySiloSheet, Bool.and_eq_true, decide_eq_true_eq] at h
+  have s := checkDesignatedDairyBatch_sound h.2
+  exact ⟨h.1, s.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2⟩
+
+theorem evaluateFrozenDairySiloSheet_verified_sound {masses : List Rat}
+    (h : evaluateFrozenDairySiloSheet masses = .verified) : checkFrozenDairySiloSheet masses = true := by
+  have hc := evaluateDesignatedDairyBatch_verified_sound h
+  simp only [checkFrozenDairySiloSheet, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨checkDesignatedDairyBatch_length hc, hc⟩
 
 /-! ## Case B: the nominal optimum fails on an admissible seasonal lot -/
 
