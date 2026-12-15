@@ -1,24 +1,33 @@
-# State
+# Project State
 
-- **Phase**: Phase 4 Gate 3 Dispositions Recorded (Gemini) — Cleared for Claude Remediation
-- **Branch / Base**: `main` at `f97ce08` (implementation `01a5ee8`) + Gate 3 review commit
-- **Toolchain**: Lean `v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (conda-activated SciPy for LP emission)
-- **Latest Verification (Baseline before remediation)**:
-  - `lake build`: 28 jobs, 0 errors, 0 `sorry`, 0 warnings, standard axioms only (74 theorems audited).
-  - `lake env lean audits/phase-4/Phase4Attack.lean`: exit 0 (baseline bypasses `P4-01`..`P4-07` reproduced).
-  - `python -m unittest python/test_solve_and_emit.py`: 42/42 OK (33 passed, 9 skipped without SciPy on bare PATH).
-- **Dispositions (`P4-01`..`P4-07`)**:
-  - **Blockers (Mandatory)**: `P4-01` (`evaluateCoupledWithFarkas` length guard), `P4-03` (frozen benchmark wrappers + `checkDesignatedCoupledPoR`).
-  - **Non-Blocking Improvements**: `P4-02` (rounding rejections), `P4-06` (`coupledUpper` scope docstring + `salty` regression), `P4-07` (`proteinRay` 3-row regression).
-  - **Deferred to Phase 5**: `P4-04` (operational safety margins), `P4-05` (ash/carb residual closure).
-  - **Known Frozen v1 Note**: `RobustLP.lean:336–343` (`evaluateWithFarkas`) shares `P4-01` quirk; preserved untouched under v1 freeze.
-- **Preserved Exact Benchmarks (USD/kg raw)**:
-  - Nominal optimum: `25014841/8125000` (`$3.078750`)
-  - Box optimum (v1): `75400032293/20200000000` (`$3.732675`)
-  - Coupled optimum: `2319860921/650000000` (`$3.569017`)
-  - Coupled PoR (`ε = 0`): `24513357/50000000` (`$0.490267`)
-  - Over-conservatism removed: `1719064309/10504000000` (`$0.163658`)
-- **Next 3 Actionable Tasks for Claude (per `audits/phase-4/Phase4-Remediation-Handoff.md`)**:
-  1. Fix `evaluateCoupledWithFarkas` (`P4-01`) + add `checkFrozenCoupledBenchmark`/`evaluateFrozenCoupledBenchmark` (`P4-03`) and `LinCoeff.coupledUpper` docstring (`P4-06`) in `CoupledSimplex.lean`.
-  2. Emit `checkDesignatedCoupledPoR` / `coupledA_designated_por_certified` in `solve_and_emit.py` / `Phase4Witnesses.lean` and add Python verification tests in `test_solve_and_emit.py`.
-  3. Add `P4-01`/`P4-02`/`P4-03`/`P4-06`/`P4-07` permanent regressions to `Phase4Regressions.lean`, audit axioms in `AxiomAudit.lean`, verify `Phase4Attack.lean` fails on `P4-01` lines 7/8/13, and confirm frozen v1/v2/v3 byte integrity.
+- **Current Phase:** Phase 4 Gate 3 remediation implemented (Claude, `059e21f`..`ca0b064` + closeout commit) -> Gemini closeout audit
+- **Last Updated:** 2026-12-14
+- **Branch:** `master` (local only, not pushed)
+
+## Build & Verification Status
+- **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
+- **`lake build`:** 28 jobs, exit 0, zero `sorry`, zero warnings, no `native_decide` / `ofReduceBool`
+- **`lake env lean RobustFormulation/AxiomAudit.lean`:** exit 0; 107 theorems, standard axioms only (103 `[propext, Classical.choice, Quot.sound]`, 1 `[propext, Quot.sound]`, 2 `[propext]`, 1 none)
+- **`lake env lean audits/phase-4/Phase4Attack.lean`:** exit 1 by design; fails only at lines 7, 8, 13 (P4-01)
+- **Python:** 49/49 OK, 0 skips, on SciPy 1.7.1, 1.8.0, 1.17.1 (bare repo Python: 33 pass + 16 skip); `Witnesses.lean` and `Phase4Witnesses.lean` regenerate byte-identically
+- **Frozen:** `git diff ad62966..HEAD` on all v1 Lean modules, `audits/phase-2`, `audits/phase-3` is empty; `data/`, `SPEC.md`, `audits/phase-4/` untouched by Claude
+
+## Preserved Benchmarks (USD/kg RAW batch, nominal Y = 0.90)
+- Nominal `25014841/8125000` ($3.078750); v1 box `75400032293/20200000000` ($3.732675)
+- Coupled `2319860921/650000000` ($3.569017); coupled PoR `24513357/50000000` ($0.490267)
+- Box over-conservatism removed `1719064309/10504000000` ($0.163658)
+
+## Gate 3 Remediation Status
+- **P4-01 (blocker):** DONE. Length guard in `evaluateCoupledWithFarkas`, `evaluateCoupledWithFarkas_length_mismatch`
+- **P4-03 (blocker):** DONE. `checkFrozenCoupledBenchmark`, `evaluateFrozenCoupledBenchmark` (+ soundness); `checkDesignatedCoupledPoR`, `coupledA_designated_por_certified`
+- **P4-02 / P4-06 / P4-07:** DONE. Rounding regressions + emitter warning; `coupledUpper` scope docstring + `salty`; 3-row `proteinRay`
+- **P4-04 / P4-05:** Deferred to Phase 5 (not implemented)
+- **Known frozen-v1 limitation:** `RobustLP.evaluateWithFarkas` keeps the P4-01 length quirk (untouched)
+
+## Next 3 Actions
+1. Gemini: closeout audit of `059e21f`, `04ae7ad`, `ca0b064` and the STATE/DECISIONS commit.
+2. Bryan: decide on pushing to GitHub after closeout (nothing pushed).
+3. Gemini: specify Phase 5 (P4-04 margins, P4-05 residual closure) if pursued.
+
+## Active Blockers
+- None.
