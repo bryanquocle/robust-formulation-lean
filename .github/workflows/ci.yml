@@ -38,7 +38,9 @@ jobs:
       - name: Build Lean 4 library and check for banned constructs
         run: |
           lake build
-          if grep -rnE '\b(sorry|admit|native_decide|ofReduceBool)\b' RobustFormulation/*.lean RobustFormulation.lean; then
+          # Skip line comments (`-- ...`) so documentation like "zero `sorry`s" is not flagged.
+          if grep -rnE '\b(sorry|admit|native_decide|ofReduceBool)\b' RobustFormulation/*.lean RobustFormulation.lean \
+               | grep -vE '^[^:]+:[0-9]+:[[:space:]]*--'; then
             echo "Banned construct found in Lean sources"
             exit 1
           fi
