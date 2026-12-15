@@ -1276,9 +1276,15 @@ P5_CSV = Path("data/sausage_ingredients_p5.csv")
 
 
 def validate_p5_csv(csv_path: Path) -> list[dict[str, str]]:
-    """v1 validation plus the residual columns: 0 <= r_min <= r_nom <= r_max <= 1, the nominal
-    composition closes against the residual interval (1 - r_max <= sum(nom) <= 1 - r_min), and
-    the slab is non-empty (sum(min) <= 1 - r_min, sum(max) >= 1 - r_max)."""
+    """v1 validation plus the residual columns: 0 <= r_min <= r_nom <= r_max <= 1, exact
+    five-part nominal closure (fat_nom + moisture_nom + protein_nom + salt_nom + residual_nom
+    == 1), and a non-empty slab (sum(min) <= 1 - r_min, sum(max) >= 1 - r_max).
+
+    Exact closure is the contract for this synthetic benchmark CSV, where residual_nom is
+    defined as the non-measured mass complement (P5-04). Independent multi-assay lab sheets
+    (fat, moisture, protein and ash measured separately, each with analytical error and
+    rounding) do not sum to exactly 1; feeding those in needs a declared residual-by-difference
+    or analytical-error reconciliation convention first."""
     rows = validate_csv(csv_path)
     errors = []
     for idx, row in enumerate(rows, start=2):
@@ -1291,8 +1297,8 @@ def validate_p5_csv(csv_path: Path) -> list[dict[str, str]]:
         if not (0 <= lo <= nom <= hi <= 1):
             errors.append(f"Row {idx} ({name}) residual: invalid bounds [{lo}, {nom}, {hi}]")
         noms = sum(parse_decimal(row[f"{f}_nom"]) for f in COMPONENTIAL_FIELDS)
-        if not (1 - hi <= noms <= 1 - lo):
-            errors.append(f"Row {idx} ({name}): nominal sum {noms} outside [1 - r_max, 1 - r_min]")
+        if noms + nom != 1:
+            errors.append(f"Row {idx} ({name}): nominal closure {noms} + residual_nom {nom} != 1")
         mins = sum(parse_decimal(row[f"{f}_min"]) for f in COMPONENTIAL_FIELDS)
         maxs = sum(parse_decimal(row[f"{f}_max"]) for f in COMPONENTIAL_FIELDS)
         if not (mins <= 1 - lo and maxs >= 1 - hi):
@@ -1350,9 +1356,41 @@ def slab_lower(name: str, si: SlabIngredient) -> Fraction:
     return -slab_upper_vec([-Fraction(c) for c in kappa(name, si.ing)], lo, hi, s_lo, s_hi)
 
 
+def unit_interval(iv) -> bool:
+    """Lean `checkUnitInterval`."""
+    return 0 <= iv[0] <= iv[1] <= 1
+
+
+def line_valid(ing: Ingredient) -> bool:
+    """Lean `checkLineValid` (the weight-sign part is checked on the blend)."""
+    return (ing.cost >= 0 and all(unit_interval(iv) for iv in
+            (ing.fat, ing.moisture, ing.protein, ing.salt))
+            and role_group_valid(ing.role, ing.group, ing.protein[0] == 0 and ing.protein[1] == 0))
+
+
+def limits_valid(lim: Limits) -> bool:
+    """Lean `checkYieldGuard lim.cookYield && checkLimitsValid lim`."""
+    unit = (lim.max_fat, lim.max_fat_plus_aw, lim.min_protein, lim.min_salt, lim.max_salt,
+            lim.seasoning_target, lim.max_spi, lim.group2_allowance, lim.min_skeletal_meat,
+            lim.max_poultry_excl_water)
+    return (0 < lim.y_lo <= lim.y_hi <= 1 and all(0 <= Fraction(v) <= 1 for v in unit)
+            and lim.min_salt <= lim.max_salt)
+
+
+def slab_duplicates_consistent(ings: list[SlabIngredient]) -> bool:
+    """Lean `checkSlabDuplicatesConsistent`: lines sharing a name agree on role, group, every
+    COA interval, cost and residual. Consistent splits stay allowed."""
+    def meta(s):
+        i = s.ing
+        return (i.role, i.group, i.fat, i.moisture, i.protein, i.salt, i.cost, s.residual)
+    return all(a.ing.name != b.ing.name or meta(a) == meta(b) for a in ings for b in ings)
+
+
 def slab_line_valid(si: SlabIngredient) -> bool:
+    """Lean `checkSlabLineValid`: `checkCoupledLineValid`, unit residual, valid slab box."""
     lo, hi, s_lo, s_hi = slab_box(si)
-    return (coupled_line_valid(si.ing) and 0 <= si.residual[0] <= si.residual[1] <= 1
+    return (line_valid(si.ing) and coupled_line_valid(si.ing)
+            and 0 <= si.residual[0] <= si.residual[1] <= 1
             and all(a <= b for a, b in zip(lo, hi)) and s_lo <= s_hi
             and sum(lo) <= s_hi and s_lo <= sum(hi))
 
@@ -1441,6 +1479,20 @@ def tighten_limits(lim: Limits, m: Margins) -> Limits:
                    y_hi=lim.y_hi + m.yield_hi)
 
 
+def margins_valid(lim: Limits, m: Margins) -> bool:
+    """Lean `checkMarginsValid`: non-negative margins and valid tightened limits."""
+    nonneg = all(v >= 0 for v in (m.fat, m.faw, m.protein, m.salt_lo, m.salt_hi,
+                                  m.yield_lo, m.yield_hi))
+    return nonneg and limits_valid(tighten_limits(lim, m))
+
+
+def checked_tighten_limits(lim: Limits, m: Margins) -> Limits:
+    """`tighten_limits` guarded by `margins_valid` (P5-07)."""
+    if not margins_valid(lim, m):
+        raise ValueError("margins negative or tightened limits invalid")
+    return tighten_limits(lim, m)
+
+
 def real_rows(lim: Limits, ings: list[SlabIngredient], band: Fraction):
     """Lean `realRow`: slab rows 0-21 plus realized seasoning band rows 22-23."""
     rows = slab_rows(lim, ings)
@@ -1454,8 +1506,35 @@ def qabs(d: Fraction) -> Fraction:
     return d if d >= 0 else -d
 
 
+def scale_valid(ings: list[SlabIngredient], taus, band, batch) -> bool:
+    """Lean `checkScaleValid`: one non-negative tolerance per line, sum < 1, band >= 0,
+    positive batch mass. Length is strict, so `zip` can never truncate silently."""
+    taus = [Fraction(t) for t in taus]
+    return (len(taus) == len(ings) and Fraction(batch) > 0 and all(t >= 0 for t in taus)
+            and sum(taus, Fraction(0)) < 1 and Fraction(band) >= 0)
+
+
+def require_scale_inputs(lim: Limits, ings: list[SlabIngredient], taus, band) -> None:
+    if not limits_valid(lim):
+        raise ValueError("invalid limits (yield guard or limit fractions)")
+    if not all(slab_line_valid(s) for s in ings):
+        raise ValueError("invalid slab line")
+    if not slab_duplicates_consistent(ings):
+        raise ValueError("duplicate ingredient names with inconsistent metadata or residual")
+    if len(taus) != len(ings):
+        raise ValueError(f"len(taus) = {len(taus)} != len(ings) = {len(ings)}")
+    taus = [Fraction(t) for t in taus]
+    if any(t < 0 for t in taus) or sum(taus, Fraction(0)) >= 1:
+        raise ValueError("tolerances must be non-negative with sum < 1")
+    if Fraction(band) < 0:
+        raise ValueError("seasoning band must be non-negative")
+
+
 def build_scale_slab_lp(lim: Limits, ings: list[SlabIngredient], taus, band: Fraction) -> LP:
-    """Mirror of Lean `buildScaleSlabLP` (24 rows; rows 0, 1, 4, 5 unshifted)."""
+    """Mirror of Lean `buildScaleSlabLP` (24 rows; rows 0, 1, 4, 5 unshifted). Raises
+    `ValueError` on inputs `checkScaleSlabOptimal` would reject (P5-01)."""
+    require_scale_inputs(lim, ings, taus, band)
+    taus = [Fraction(t) for t in taus]
     out = []
     for i, (a, rhs) in enumerate(real_rows(lim, ings, band)):
         shift = Fraction(0) if i in SHIFT_FREE_ROWS else sum(
@@ -1468,10 +1547,28 @@ def lower_term(d, lo, hi):
     return d * lo if d >= 0 else d * hi
 
 
+def plant_inputs_valid(lim: Limits, ings: list[SlabIngredient], masses, taus, band, batch) -> bool:
+    """Lean `checkPlantInputsValid` plus the `0 < sum(M - B tau)` guard of `checkPlantBatch`."""
+    if len(masses) != len(ings) or len(taus) != len(ings):
+        return False
+    masses = [Fraction(m) for m in masses]
+    taus = [Fraction(t) for t in taus]
+    return (limits_valid(lim) and all(slab_line_valid(s) for s in ings)
+            and slab_duplicates_consistent(ings) and scale_valid(ings, taus, band, batch)
+            and all(m >= 0 for m in masses) and sum(masses, Fraction(0)) == Fraction(batch)
+            and sum((m - Fraction(batch) * t for m, t in zip(masses, taus)), Fraction(0)) > 0)
+
+
 def plant_batch_failures(lim: Limits, ings: list[SlabIngredient], masses, taus=None,
                          band=DEFAULT_BAND, batch=DEFAULT_BATCH_KG) -> list[int]:
-    """Mirror of Lean `checkPlantRows`: shifted rows whose worst weighing breaks the row."""
+    """Mirror of Lean `checkPlantRows`: shifted rows whose worst weighing breaks the row.
+    Raises `ValueError` on malformed inputs (P5-01)."""
     taus = DEFAULT_TAUS if taus is None else taus
+    if not plant_inputs_valid(lim, ings, masses, taus, band, batch):
+        raise ValueError("malformed plant batch inputs (see checkPlantInputsValid)")
+    masses = [Fraction(m) for m in masses]
+    taus = [Fraction(t) for t in taus]
+    batch = Fraction(batch)
     fails = []
     for i, (a, rhs) in enumerate(real_rows(lim, ings, band)):
         if i in SHIFT_FREE_ROWS:
@@ -1488,16 +1585,12 @@ def check_plant_batch(lim: Limits, ings: list[SlabIngredient], masses, taus=None
     """Mirror of Lean `checkPlantBatch` (validity, exact target seasoning, positive minimum
     total, every shifted row at the worst weighing)."""
     taus = DEFAULT_TAUS if taus is None else taus
+    if not plant_inputs_valid(lim, ings, masses, taus, band, batch):
+        return False
     masses = [Fraction(m) for m in masses]
-    if len(masses) != len(ings) or len(taus) != len(ings):
-        return False
     total = sum(masses)
-    if total <= 0 or not all(slab_line_valid(s) for s in ings) or any(m < 0 for m in masses):
-        return False
     seas = sum((m for m, s in zip(masses, ings) if s.ing.role == "seasoning"), Fraction(0))
     if seas / total != lim.seasoning_target:
-        return False
-    if sum((m - batch * t for m, t in zip(masses, taus)), Fraction(0)) <= 0:
         return False
     return not plant_batch_failures(lim, ings, masses, taus, band, batch)
 
@@ -1553,7 +1646,7 @@ def run_pipeline_phase5(csv_path: Path, emit: Path, v1_csv: Path = Path("data/sa
 
     # 5b scale-robust optima and plant batches
     s1 = solve_exact(build_scale_slab_lp(lim, ings, DEFAULT_TAUS, DEFAULT_BAND))
-    tl = tighten_limits(lim, DEFAULT_MARGINS)
+    tl = checked_tighten_limits(lim, DEFAULT_MARGINS)
     s2 = solve_exact(build_scale_slab_lp(tl, ings, DEFAULT_TAUS, DEFAULT_BAND))
     for lim_, batch in ((lim, BATCH_5B1), (tl, BATCH_5B2)):
         if not check_plant_batch(lim_, ings, batch):
@@ -1604,6 +1697,13 @@ LEAN_TEMPLATE_P5 = """-- GENERATED by python/solve_and_emit.py --emit-phase5 fro
 -- Witnesses.lean (moisture-only cook shrink, SPEC.md §5 exclusions). HiGHS only chooses a basis;
 -- exact rational certificates are rebuilt in Python and re-checked by the kernel.
 -- Units: costs are USD per kg of RAW batch (before cook shrink); batch sheets in kg.
+-- `L` is the modeled baseline: encoded 9 CFR 319.180 / 318.22 / 424.21 limits plus house specs,
+-- under moisture-only cook shrink and the SPEC.md §5/§8 exclusions.
+-- Seasoning: the sheet target is fixed at 1.5%; realized batch seasoning spans [1.45%, 1.55%].
+-- Aggregate spice mass does not certify active curing agents (cure/phosphate are excluded).
+-- Residual bands in data/sausage_ingredients_p5.csv are synthetic benchmark assumptions for the
+-- non-measured mass complement (NaCl counted separately as salt). Case C5 is a declared
+-- uncertainty stress case, not a validated supplier claim.
 import RobustFormulation.OperationalMargins
 import RobustFormulation.Phase4Witnesses
 
@@ -1740,7 +1840,9 @@ theorem batch1_cost :
   decide +kernel
 
 /-- Every weighing within ±50 g (majors) / ±10 g (minors) of the sheet, every slab lot and every
-    yield in [0.88, 0.92] is compliant with realized seasoning in [1.45%, 1.55%]. -/
+    yield in [0.88, 0.92] is compliant with the modeled baseline limits `L`, with realized
+    seasoning in [1.45%, 1.55%] (target fixed at 1.5%; spice mass does not certify curing
+    agents). Slab lots use the synthetic residual bands of the Phase 5 CSV. -/
 theorem batch1_sound :
     ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
         Vec.ofList batch1 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧
@@ -1776,8 +1878,11 @@ theorem batch2_below_v1_box :
       vsum 6 (Vec.ofList batch2) < robustCert.primalObj := by
   decide +kernel
 
-/-- The guardbanded sheet is compliant under the statutory `L`, for every weighing in tolerance,
-    every slab lot and every yield in [0.88, 0.92] (margin monotonicity). -/
+/-- The guardbanded sheet is compliant under the modeled baseline limits L (encoded 9 CFR
+    319.180 / 318.22 / 424.21 limits plus house specs, under moisture-only cook shrink and
+    SPEC.md §5/§8 exclusions), for every weighing in tolerance, every slab lot and every yield
+    in [0.88, 0.92] (margin monotonicity). Realized seasoning stays in [1.45%, 1.55%] around the
+    fixed 1.5% target; spice mass does not certify curing agents. -/
 theorem batch2_statutory_sound :
     ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
         Vec.ofList batch2 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧

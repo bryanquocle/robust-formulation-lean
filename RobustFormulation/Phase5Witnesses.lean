@@ -5,6 +5,13 @@
 -- Witnesses.lean (moisture-only cook shrink, SPEC.md §5 exclusions). HiGHS only chooses a basis;
 -- exact rational certificates are rebuilt in Python and re-checked by the kernel.
 -- Units: costs are USD per kg of RAW batch (before cook shrink); batch sheets in kg.
+-- `L` is the modeled baseline: encoded 9 CFR 319.180 / 318.22 / 424.21 limits plus house specs,
+-- under moisture-only cook shrink and the SPEC.md §5/§8 exclusions.
+-- Seasoning: the sheet target is fixed at 1.5%; realized batch seasoning spans [1.45%, 1.55%].
+-- Aggregate spice mass does not certify active curing agents (cure/phosphate are excluded).
+-- Residual bands in data/sausage_ingredients_p5.csv are synthetic benchmark assumptions for the
+-- non-measured mass complement (NaCl counted separately as salt). Case C5 is a declared
+-- uncertainty stress case, not a validated supplier claim.
 import RobustFormulation.OperationalMargins
 import RobustFormulation.Phase4Witnesses
 
@@ -146,7 +153,9 @@ theorem batch1_cost :
   decide +kernel
 
 /-- Every weighing within ±50 g (majors) / ±10 g (minors) of the sheet, every slab lot and every
-    yield in [0.88, 0.92] is compliant with realized seasoning in [1.45%, 1.55%]. -/
+    yield in [0.88, 0.92] is compliant with the modeled baseline limits `L`, with realized
+    seasoning in [1.45%, 1.55%] (target fixed at 1.5%; spice mass does not certify curing
+    agents). Slab lots use the synthetic residual bands of the Phase 5 CSV. -/
 theorem batch1_sound :
     ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
         Vec.ofList batch1 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧
@@ -182,8 +191,11 @@ theorem batch2_below_v1_box :
       vsum 6 (Vec.ofList batch2) < robustCert.primalObj := by
   decide +kernel
 
-/-- The guardbanded sheet is compliant under the statutory `L`, for every weighing in tolerance,
-    every slab lot and every yield in [0.88, 0.92] (margin monotonicity). -/
+/-- The guardbanded sheet is compliant under the modeled baseline limits L (encoded 9 CFR
+    319.180 / 318.22 / 424.21 limits plus house specs, under moisture-only cook shrink and
+    SPEC.md §5/§8 exclusions), for every weighing in tolerance, every slab lot and every yield
+    in [0.88, 0.92] (margin monotonicity). Realized seasoning stays in [1.45%, 1.55%] around the
+    fixed 1.5% target; spice mass does not certify curing agents. -/
 theorem batch2_statutory_sound :
     ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
         Vec.ofList batch2 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧

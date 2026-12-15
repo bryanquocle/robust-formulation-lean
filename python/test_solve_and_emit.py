@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import solve_and_emit as se  # noqa: E402
 from solve_and_emit import validate_csv  # noqa: E402
 from fractions import Fraction  # noqa: E402
+from dataclasses import replace  # noqa: E402
 
 try:
     import numpy  # noqa: F401
@@ -476,7 +477,7 @@ class Phase5Ingestion(unittest.TestCase):
         def edit(rows):
             rows[0]["moisture_min"], rows[0]["moisture_nom"], rows[0]["moisture_max"] = "0.50", "0.55", "0.55"
             rows[0]["fat_nom"], rows[0]["protein_nom"] = "0.22", "0.18"
-            rows[0]["residual_min"], rows[0]["residual_nom"], rows[0]["residual_max"] = "0", "0.01", "0.05"
+            rows[0]["residual_min"], rows[0]["residual_nom"], rows[0]["residual_max"] = "0", "0.05", "0.05"
             return rows
         slab = se.load_slab_ingredients(write_p5_variant(edit))[0]
         self.assertTrue(se.coupled_line_valid(slab.ing))
@@ -568,6 +569,85 @@ class Phase5Pipeline(unittest.TestCase):
             committed = (REPO / "RobustFormulation" / name).read_bytes()
             self.assertEqual(a.read_bytes(), b.read_bytes(), name)
             self.assertEqual(a.read_bytes(), committed, name)
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase5Gate3(unittest.TestCase):
+    """audits/phase-5/Phase5-Claude-Remediation.md Tracks A and B (Python side)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.I = se.load_slab_ingredients(P5_CSV)
+        cls.L = se.DEFAULT_LIMITS
+        cls.T = se.DEFAULT_TAUS
+        cls.risky = [Fraction("40.8"), Fraction("32.7"), *se.BATCH_5B1[2:]]
+        cls.slurry = [0, 0, Fraction("76.8"), 20, Fraction("1.7"), Fraction("1.5")]
+        cls.dup = se.SlabIngredient(cls.I[0].ing, (Fraction(9, 1000), Fraction(12, 1000)))
+
+    def test_p501_risky(self):
+        self.assertEqual(se.plant_batch_failures(self.L, self.I, self.risky), [8, 15])
+        self.assertFalse(se.check_plant_batch(self.L, self.I, self.risky))
+
+    def test_p501_check_plant_batch_rejects(self):
+        L, I, T = self.L, self.I, self.T
+        bad_lim = replace(L, y_lo=Fraction(0))
+        cases = {
+            "batch=1": lambda: se.check_plant_batch(L, I, self.risky, batch=1),
+            "negated taus": lambda: se.check_plant_batch(L, I, self.risky, [-t for t in T]),
+            "slurry [-1]*6": lambda: se.check_plant_batch(L, I, self.slurry, [-1] * 6),
+            "duplicate clash": lambda: se.check_plant_batch(L, I + [self.dup], se.BATCH_5B1 + [0], T + [0]),
+            "negative band": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, band=Fraction(-1)),
+            "invalid lim": lambda: se.check_plant_batch(bad_lim, I, se.BATCH_5B1),
+            "short taus": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, []),
+            "long taus": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, T + [999]),
+        }
+        for name, fn in cases.items():
+            self.assertFalse(fn(), name)
+        self.assertTrue(se.check_plant_batch(L, I, se.BATCH_5B1))
+
+    def test_p501_raises(self):
+        L, I, T, B = self.L, self.I, self.T, se.DEFAULT_BAND
+        bad_lim = replace(L, min_salt=Fraction(1, 10))  # min_salt > max_salt
+        for taus, band, lim, ings in (([], B, L, I), (T + [999], B, L, I),
+                                      ([-t for t in T], B, L, I), (T, Fraction(-1), L, I),
+                                      (T, B, bad_lim, I), (T + [0], B, L, I + [self.dup])):
+            with self.assertRaises(ValueError):
+                se.build_scale_slab_lp(lim, ings, taus, band)
+            masses = se.BATCH_5B1 + [0] * (len(ings) - len(I))
+            with self.assertRaises(ValueError):
+                se.plant_batch_failures(lim, ings, masses, taus, band)
+
+    def test_p501_consistent_split_allowed(self):
+        twin = se.SlabIngredient(self.I[0].ing, self.I[0].residual)
+        self.assertTrue(se.slab_duplicates_consistent(self.I + [twin]))
+        self.assertTrue(se.check_plant_batch(self.L, self.I + [twin], se.BATCH_5B1 + [0], self.T + [0]))
+
+    def test_p504_exact_nominal_closure(self):
+        se.validate_p5_csv(P5_CSV)
+        bad = write_p5_variant(set_field(0, "residual_nom", "0.012"))
+        with self.assertRaises(ValueError):
+            se.validate_p5_csv(bad)
+
+    def test_p505_reoptimized_rescue(self):
+        wide = [se.SlabIngredient(w, s.residual) for w, s in zip(se.widen(se.load_ingredients(GOOD_CSV)), self.I)]
+        out = se.run_pipeline_phase5(P5_CSV, Path(_TMP.name) / "P5_g3.lean", v1_csv=GOOD_CSV)
+        extra = [replace(wide[0], residual=(wide[0].residual[0], Fraction(13, 1000)))] + wide[1:]
+        lp = se.build_slab_robust_lp(self.L, extra)
+        fixed = se.mat_vec(lp.A, out["rescue_x"])
+        self.assertTrue(any(fixed[i] < lp.b[i] for i in range(len(lp.b))))
+        self.assertEqual(se.solve_exact(lp).obj, Fraction(60759638407, 12636500000))
+
+    def test_p507_checked_tighten_limits(self):
+        L = self.L
+        self.assertEqual(se.checked_tighten_limits(L, se.DEFAULT_MARGINS),
+                         se.tighten_limits(L, se.DEFAULT_MARGINS))
+        relax = se.Margins(Fraction(-1, 1000), 0, Fraction(-1, 1000), 0, 0, 0, 0)
+        inverted = replace(se.DEFAULT_MARGINS, salt_lo=Fraction(1, 100))
+        below = replace(se.DEFAULT_MARGINS, fat=Fraction(31, 100))
+        for m in (relax, inverted, below):
+            self.assertFalse(se.margins_valid(L, m))
+            with self.assertRaises(ValueError):
+                se.checked_tighten_limits(L, m)
 
 
 if __name__ == "__main__":
