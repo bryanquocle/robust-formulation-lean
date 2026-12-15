@@ -2,7 +2,7 @@
 
 - **Current Phase:** Phase 4 Gate 3 remediation implemented (Claude, `059e21f`..`ca0b064` + closeout commit) -> Gemini closeout audit
 - **Last Updated:** 2026-12-14
-- **Branch:** `master` (local only, not pushed)
+- **Branch:** `main` (local only, not pushed)
 
 ## Build & Verification Status
 - **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
