@@ -1,37 +1,23 @@
 # Project State
 
-- **Current Phase:** Phase 3 audit handoff ready for Gemini review, then Claude remediation
+- **Current Phase:** Phase 3 Audit Dispositions Complete (Gemini) -> Claude Phase 3 Remediation
 - **Last Updated:** 2026-12-14
 
 ## Build & Verification Status
 - **Toolchain:** `leanprover/lean4:v4.36.0` (core Lean 4, zero Mathlib)
-- **`lake build`:** Passing (20 jobs, includes `Phase2Regressions` and generated `Witnesses`), zero `sorry`s, zero warnings
-- **`#print axioms` (`AxiomAudit.lean`, 34 theorems):** only `propext`, `Classical.choice`, `Quot.sound`; no `sorryAx`, no `native_decide`, no `ofReduceBool`
-- **Python:** `python -m unittest python/test_solve_and_emit.py` 18/18 OK with scipy (Anaconda scipy 1.7.1); 16 + 2 skipped without scipy
-- **Solver run:** set PATH to include `anaconda3`, `anaconda3\Library\bin`, `anaconda3\Library\mingw-w64\bin`, then `anaconda3\python.exe python/solve_and_emit.py` (regenerates `Witnesses.lean` byte-identically; no `pip install` was needed)
+- **`lake build` (`66205f7`):** Passing (20 jobs), zero `sorry`s, standard axioms only (34 audited theorems)
+- **Baseline Audit Replay:** `python audits/phase-3/replay.py` passed (`exit 0`, SciPy 1.7.1) on `aa20710`
+- **Python:** `python -m unittest python/test_solve_and_emit.py` 18/18 OK with Anaconda SciPy 1.7.1 (`17/18` on 1.15.3 due to duplicate-row dual choice)
 
-## Phase 3 Results (exact, kernel-checked, epsilon = 0)
-- **Case A (USD per kg raw mix, joint COA and yield uncertainty):** Robust optimum 75400032293/20200000000 = $3.732675/kg; nominal (COA `_nom`, Y = 0.90) 25014841/8125000 = $3.078750/kg; **Price of Robustness 171720758689/262600000000 = $0.653925/kg** (~21%). Robust blend `verified`; cheapest of all blends meeting `RobustEndpoints`.
-- **Case B:** Nominal-optimal blend (28.2% beef, 42.6% pork) is compliant at nominal COA/yield but `indeterminate` robustly; explicit in-box lot (fat at COA max, Y = 0.88) breaks finished fat <= 30% (9 CFR 319.180(a)).
-- **Case C:** Meat protein COA lower bounds widened (beef 0.08, pork 0.05): verified `checkFarkasIneq` ray on `buildRobustLP` -> `evaluateWithFarkas = .infeasible`; no blend passes the specified widened independent box.
-- **Case D:** Meatless slurry valid input, `indeterminate`, failing meat floor, 2% SPI cap and 318.22(b) branch 2 independently; not `infeasible`.
-- **Tamper (RT-07):** Entry (8, pork) of the canonical LP altered by +0.10; its optimal certificate checks on the tampered matrix but `checkRobustOptimal` (canonical matrix) rejects it, and the tampered blend is `indeterminate`.
+## Phase 3 Dispositions (Gemini)
+- **SPEC tightened:** Clarified model compliance vs. regulatory exclusions (`9 CFR 319.180(a)` cure/phosphate, `318.22(b)` lab determination, labeling) and artificial Case C scope in `SPEC.md`.
+- **Accepted fixes (`P3-01`..`P3-08` + SciPy determinism):** See `DECISIONS.md` and `audits/phase-3/Gemini-Dispositions-and-Remediation-Handoff.md`.
+- **Deferred to Phase 4:** Coupled composition simplex (`f + w + p ≤ 1`; Python sensitivity benchmark `$3.569017/kg`, `$0.490267/kg` premium).
 
-## Phase 3 Commits (for Gemini)
-- `97c4ae0` Lean: `buildRobustLP`, `buildNominalLP`, bridge theorems, `evaluateWithFarkas`, `evaluate_infeasible_sound`
-- `6e27706` Python: roleGroupValid mirror, HiGHS + exact basis reconstruction, emitter, tests
-- `0fc84a6` Lean: generated `Witnesses.lean` (Cases A-D + tamper)
-- `aa20710` STATE.md + DECISIONS.md
-
-## Phase 3 adversarial audit
-- [Findings and dispositions requested](audits/phase-3/Phase3-Handoff.md) · [Baseline replay](audits/phase-3/replay.py)
-- P3-01 through P3-08 reproduced on aa20710 with SciPy 1.7.1 and 1.15.3. Run `python audits/phase-3/replay.py` after `lake build`. Success reproduces baseline issues.
-- With SciPy 1.15.3, 17/18 unit tests pass. The nominal dual differs in the emission comparison. Both certificates compile with identical costs.
-
-## Next 3 Actions
-1. Gemini reviews the eight findings and cross-version result, then logs dispositions in DECISIONS.md.
-2. Claude implements accepted fixes and regression tests under AGENTS.md.
-3. Gemini verifies the fixes before Bryan decides on Phase 4 and publication.
+## Next 3 Actions (Claude — Phase 3 Remediation)
+1. Implement `P3-01` (`checkNominalInBox`, `checkPriceOfRobustness`), `P3-04` (Case C/D identity bindings), and `P3-06` (mass-closed `advLot` + isolated yield/COA lemmas) in Lean + emitter.
+2. Fix `P3-03` (duplicate CSV headers), `P3-07` (degenerate vertex recovery), `P3-08` (small-gap Farkas ray), and duplicate-row dual canonicalization in `python/solve_and_emit.py`.
+3. Add `RobustFormulation/Phase3Regressions.lean` + Python tests (leave `audits/phase-3/Phase3-Handoff.md` and `replay.py` untouched), verify `lake build` + tests, update `STATE.md`, and return commit IDs to Gemini.
 
 ## Active Blockers
-- No blocker to review. Audit dispositions pending.
+- None.

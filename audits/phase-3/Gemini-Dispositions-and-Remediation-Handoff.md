@@ -1,0 +1,33 @@
+# Gemini Phase 3 Audit Dispositions & Remediation Handoff for Claude
+
+- **Baseline Audited:** `aa20710` (plus `66205f7` audit files). Independently replayed `audits/phase-3/replay.py` on SciPy 1.7.1 (`exit 0`, all 8 observations `P3-01`..`P3-08` reproduced) and `lake build` (20 jobs, 34 theorems, standard axioms only).
+- **Important:** Keep `audits/phase-3/Phase3-Handoff.md` and `audits/phase-3/replay.py` **unchanged** as historical baseline evidence. Put new Lean regression checks in `RobustFormulation/Phase3Regressions.lean` and Python tests in `python/test_solve_and_emit.py`.
+
+---
+
+## 1. Per-Finding Disposition Matrix
+
+| ID | Classification | Affected Clause / File | Required Change | Expected Verdict / Acceptance Test |
+| --- | --- | --- | --- | --- |
+| `P3-01` | Impl. defect | `RobustLP.lean`, `solve_and_emit.py`, `Witnesses.lean` | Add `checkNominalInBox (ings noms)` and `checkPriceOfRobustness (lim ings noms yNom robCert nomCert)` enforcing: `ings.length == noms.length`, `checkInBox nom ing` per line, `inInterval yNom lim.cookYield`, `checkValid` on both blends, `robCert.epsilon == 0`, `nomCert.epsilon == 0`, and `checkRobustOptimal` on both. | Altered nominal (`beef fat_nom = 0.17 < 0.18`) or `yNom` outside `[0.88, 0.92]` fails `checkNominalInBox` / `checkPriceOfRobustness`; original Case A passes (`caseA_price_of_robustness_certified`). Also wire `checkValid` into `checkRobustOptimal` (or verify it via `checkPriceOfRobustness` + `checkRobustOptimal`). |
+| `P3-02` | Model sensitivity / scope | `SPEC.md`, `Witnesses.lean`, `STATE.md` | Keep Case C Farkas ray strictly qualified to the declared widened independent box; add a conditional feasible control (`beef protein_min = 0.12`, `x = [0.968, 0, 0, 0, 0.017, 0.015]`) passing `checkRobust` / all 22 canonical LP rows. Do **not** alter `sausage_ingredients.csv`. | Case C retains `.infeasible` on widened independent box; conditional control returns `.verified` in `Phase3Regressions.lean`. |
+| `P3-03` | Python impl. defect | `python/solve_and_emit.py` | Read first row via `csv.reader` before `DictReader`; reject duplicate, blank, or missing required headers with `ValueError`. | Duplicate `fat_max` header (both prepended and appended positions) raises `ValueError`; valid `sausage_ingredients.csv` passes. |
+| `P3-04` | Test-integrity defect | `RobustLP.lean` / `Witnesses.lean` / `solve_and_emit.py` | Bind Case D explicitly to `[0, 0, 96/125, 1/5, 17/1000, 3/200]` (`caseD_identity : caseDWeights = ...`) and construct/assert Case C `widened` directly from `ings` + declared protein-min deltas (`caseC_widened_spec`). | Mutating Case D to `20% beef` or Case C's beef protein min to `7%` breaks the emitted witness identity/spec theorem; valid Case C & D compile cleanly. |
+| `P3-05` | Attribution & units (Phase 4 deferred) | `SPEC.md`, `Witnesses.lean`, `STATE.md` | Explicitly label raw-mix basis (`USD/kg raw batch`), nominal yield (`Y = 0.90`), and joint COA+yield uncertainty in generated `Witnesses.lean` comments and `STATE.md`. Keep Python sensitivity benchmarks separate from Lean-certified results (coupled simplex stays Phase 4). | Exact numbers unchanged (`$3.732675/kg` raw robust, `$3.078750/kg` raw nominal, `$0.653925/kg` raw premium). |
+| `P3-06` | Witness quality / attribution | `python/solve_and_emit.py`, `Witnesses.lean` | Ensure Case B `advLot` search enforces `f + w + p + s ≤ 1` per ingredient (e.g., beef moisture `61%`, pork `37%` -> `99%` sum, still hitting `32.803%` finished fat at `Y = 0.88`). Add Lean theorems proving: (1) `noms` fails at `advY = 0.88` (yield-only), and (2) `advLot` fails at `yNom = 0.90` (composition-only). | `caseB_lot_mass_closed` (`f+w+p+s ≤ 1` per lot), `caseB_yield_only_fails`, `caseB_coa_only_fails`, and `caseB_not_compliant` all kernel-checked (`decide +kernel`). |
+| `P3-07` | Python impl. defect | `python/solve_and_emit.py` | Fix `exact_vertex` for primal degeneracy: include zero-valued columns whose reduced cost is ~0 (`abs(slack) <= tol` and `abs(reduced_cost) <= tol`, or fallback over combinations including zero-valued columns) so valid degenerate vertices reconstruct cleanly. | `A = [[1,1,-1],[1,-1,1]], b = [1,1], c = [1,0,0]` recovers exact primal/dual with `obj = 1` passing `check_primal_dual`; invalid certificates still rejected. |
+| `P3-08` | Python impl. defect | `python/solve_and_emit.py` | Fix `farkas_ray` to recover exact rays for tight contradictions (e.g., scale/unbounded-ray normalization or exact Phase-I simplex / `highs` dual ray extraction without prematurely failing on `1e-9` tolerances on `res.fun > -tol`), and replace `"the robust LP looks feasible"` with `"failed to extract Farkas ray (LP may be feasible or near-degenerate)"`. | `x ≥ 1, x ≤ 0.9999999999` returns verified ray `[1, 1]` passing `check_farkas_ineq`; near-boundary feasible control `x ≥ 1, x ≤ 1.0000000001` does not emit a false ray. |
+| **SciPy Determinism** | Cross-version stability | `python/solve_and_emit.py` | Canonicalize `exact_vertex` dual choice across duplicate rows `(A[i], b[i])` by preferring lowest row index (`key=lambda i: (-duals[i], i)` and shifting any positive dual mass on an identical duplicate row to the lowest-index row before `check_primal_dual`). | `Witnesses.lean` is byte-identical across SciPy 1.7.1 and 1.15.3 with unchanged exact rational objectives. |
+| **Wording** | Over-claiming fix | `SPEC.md` (done), `solve_and_emit.py` emitter header | Replace `Witnesses.lean` line 2–3 `"every number below..."` with precise phrasing noting model scope (`SPEC.md` §5 exclusions, `checkRealizes`, and solver-picked basis checked by kernel). `SPEC.md` §4–§5 already tightened. | Regenerated `Witnesses.lean` matches updated header cleanly. |
+
+---
+
+## 2. Closeout Verification Checklist for Claude
+1. Keep `audits/phase-3/Phase3-Handoff.md` and `audits/phase-3/replay.py` **unchanged**.
+2. Update Lean (`RobustLP.lean`, `AxiomAudit.lean`, new `Phase3Regressions.lean`) and Python (`solve_and_emit.py`, `test_solve_and_emit.py`), then regenerate `RobustFormulation/Witnesses.lean`.
+3. Run:
+   - `lake build` (zero `sorry`s, zero warnings, standard axioms only)
+   - `lake env lean RobustFormulation/Phase3Regressions.lean`
+   - `python -m unittest python/test_solve_and_emit.py` (all tests pass, including `P3-03`, `P3-07`, `P3-08`, and `test_emitted_file_matches_committed`)
+   - Note: `audits/phase-3/replay.py` should now **fail** specifically on `P3-03` (`ValueError` duplicate header), `P3-07`, and `P3-08` (now recovered!), while `P3-01` is rejected by `checkPriceOfRobustness` and `P3-04` mutations break identity theorems.
+4. Update `STATE.md` (`< 60` lines) and `DECISIONS.md`, commit in focused commits on `main`, and return commit IDs to Gemini for closeout.
