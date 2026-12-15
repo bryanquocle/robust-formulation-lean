@@ -432,5 +432,143 @@ class Phase4Gate3(unittest.TestCase):
             self.assertEqual(a.read_text(encoding="utf-8"), committed)
 
 
+P5_CSV = REPO / "data" / "sausage_ingredients_p5.csv"
+
+
+def write_p5_variant(edit) -> Path:
+    with P5_CSV.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames
+        rows = list(reader)
+    rows = edit(rows)
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"p5_variant_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return tmp
+
+
+class Phase5Ingestion(unittest.TestCase):
+    """Residual CSV validation and exact slab mirrors (no solver needed)."""
+
+    def test_p5_csv_loads(self):
+        ings = se.load_slab_ingredients(P5_CSV)
+        self.assertEqual(len(ings), 6)
+        self.assertEqual([s.ing for s in ings], se.load_ingredients(GOOD_CSV))
+        self.assertEqual(ings[3].residual, (Fraction(2, 100), Fraction(4, 100)))
+        self.assertTrue(all(se.slab_line_valid(s) for s in ings))
+
+    def test_residual_bounds_rejected(self):
+        for field, value in (("residual_min", "-0.01"), ("residual_max", "1.5"),
+                             ("residual_min", "0.02"), ("residual_nom", "abc")):
+            bad = write_p5_variant(set_field(0, field, value))
+            with self.assertRaises(ValueError, msg=f"{field}={value}"):
+                se.validate_p5_csv(bad)
+
+    def test_nominal_closure_rejected(self):
+        bad = write_p5_variant(set_field(3, "residual_min", "0.035"))  # SPI nominal sum 0.97 > 1 - 0.035
+        with self.assertRaises(ValueError):
+            se.validate_p5_csv(bad)
+
+    def test_empty_slab_rejected(self):
+        def edit(rows):
+            rows[0]["moisture_min"], rows[0]["moisture_nom"], rows[0]["moisture_max"] = "0.50", "0.55", "0.55"
+            rows[0]["fat_nom"], rows[0]["protein_nom"] = "0.22", "0.18"
+            rows[0]["residual_min"], rows[0]["residual_nom"], rows[0]["residual_max"] = "0", "0.01", "0.05"
+            return rows
+        slab = se.load_slab_ingredients(write_p5_variant(edit))[0]
+        self.assertTrue(se.coupled_line_valid(slab.ing))
+        self.assertFalse(se.slab_line_valid(replace_residual(slab, (Fraction(0), Fraction(1, 100)))))
+
+    def test_salty_slab_upper_exact(self):
+        lo = [Fraction(0), Fraction(1, 10), Fraction(0), Fraction(0)]
+        hi = [Fraction(0), Fraction(1, 10), Fraction(0), Fraction(1)]
+        k = [Fraction(0), Fraction(0), Fraction(0), Fraction(2)]
+        self.assertEqual(se.slab_upper_vec(k, lo, hi, Fraction(0), Fraction(1)), Fraction(9, 5))
+
+    def test_tighten_limits(self):
+        lim, tl = se.DEFAULT_LIMITS, se.tighten_limits(se.DEFAULT_LIMITS, se.DEFAULT_MARGINS)
+        self.assertEqual(tl.max_fat, lim.max_fat - Fraction(1, 400))
+        self.assertEqual(tl.min_protein, lim.min_protein + Fraction(1, 400))
+        self.assertEqual((tl.y_lo, tl.y_hi), (lim.y_lo - Fraction(1, 200), lim.y_hi + Fraction(1, 200)))
+
+    def test_plant_batches(self):
+        ings = se.load_slab_ingredients(P5_CSV)
+        lim = se.DEFAULT_LIMITS
+        tl = se.tighten_limits(lim, se.DEFAULT_MARGINS)
+        self.assertTrue(se.check_plant_batch(lim, ings, se.BATCH_5B1))
+        self.assertTrue(se.check_plant_batch(tl, ings, se.BATCH_5B2))
+        self.assertFalse(se.check_plant_batch(tl, ings, se.BATCH_5B1))
+        self.assertFalse(se.check_plant_batch(lim, ings, se.BATCH_5B1 + [Fraction(0)]))
+        self.assertFalse(se.check_plant_batch(lim, ings, se.BATCH_5B1[:-1]))
+        self.assertEqual(sum(se.BATCH_5B1), 100)
+        self.assertEqual(sum(se.BATCH_5B2), 100)
+
+
+def replace_residual(slab, residual):
+    return se.SlabIngredient(slab.ing, residual)
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase5Pipeline(unittest.TestCase):
+    """SPEC.md §8 exact targets, byte identity and determinism."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P5_a.lean"
+        cls.out = se.run_pipeline_phase5(P5_CSV, cls.path, v1_csv=GOOD_CSV)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_seven_exact_targets(self):
+        o = self.out
+        self.assertEqual(o["slab_obj"], Fraction(230823137157, 64675000000))
+        self.assertEqual(o["slab_obj"] - o["nominal_obj"], Fraction(2438846369, 4975000000))
+        self.assertEqual(o["rescue_obj"], Fraction(15195533967, 3184000000))
+        self.assertEqual(o["s1_obj"], Fraction(144772158772843, 40421875000000))
+        self.assertEqual(o["b1_cost"], Fraction(359947, 100000))
+        self.assertEqual(o["s2_obj"], Fraction(192181516224677, 51740000000000))
+        self.assertEqual(o["b2_cost"], Fraction(372977, 100000))
+
+    def test_v1_and_phase4_benchmarks_preserved(self):
+        self.assertEqual(self.out["nominal_obj"], Fraction(25014841, 8125000))
+        self.assertEqual(self.out["coupled_obj"], Fraction(2319860921, 650000000))
+
+    def test_separation_and_c5(self):
+        self.assertEqual(self.out["p4_failed_rows"], [13])
+        self.assertEqual(sum(self.out["slab_x"]), 1)
+        self.assertGreater(sum(self.out["c5_ray"]), 0)
+        self.assertEqual(self.out["slab_scale_fails"], [6, 8, 15, 17])
+        self.assertEqual(self.out["slab_tight_fails"], [6, 8, 15, 17])
+
+    def test_ordering(self):
+        o = self.out
+        self.assertLess(o["slab_obj"], o["coupled_obj"])
+        self.assertLess(o["slab_obj"], o["s1_obj"])
+        self.assertLess(o["s1_obj"], o["b1_cost"])
+        self.assertLess(o["s2_obj"], o["b2_cost"])
+        self.assertLess(o["b2_cost"], Fraction(75400032293, 20200000000))
+
+    def test_designated_por_emitted(self):
+        self.assertIn("def checkDesignatedSlabPoR (rob nom : PrimalDualCert) : Bool :=", self.text)
+        self.assertIn("checkSlabPriceOfRobustness L ings5 noms5 yNom5 rob nom", self.text)
+        self.assertIn("theorem slabA_designated_por_certified", self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool"):
+            self.assertNotIn(bad, self.text)
+
+    def test_regeneration_byte_identical_all_three(self):
+        jobs = (("Witnesses.lean", lambda o: se.run_pipeline(GOOD_CSV, o)),
+                ("Phase4Witnesses.lean", lambda o: se.run_pipeline_phase4(GOOD_CSV, o)),
+                ("Phase5Witnesses.lean", lambda o: se.run_pipeline_phase5(P5_CSV, o, v1_csv=GOOD_CSV)))
+        for name, fn in jobs:
+            a, b = Path(_TMP.name) / f"p5g1_{name}", Path(_TMP.name) / f"p5g2_{name}"
+            fn(a)
+            fn(b)
+            committed = (REPO / "RobustFormulation" / name).read_bytes()
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+            self.assertEqual(a.read_bytes(), committed, name)
+
+
 if __name__ == "__main__":
     unittest.main()

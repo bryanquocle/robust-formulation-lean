@@ -1268,6 +1268,529 @@ end RobustFormulation.Phase4Witnesses
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase 5: residual slab, operational margins, weighing robustness (SPEC.md §8)
+# ---------------------------------------------------------------------------
+
+P5_CSV = Path("data/sausage_ingredients_p5.csv")
+
+
+def validate_p5_csv(csv_path: Path) -> list[dict[str, str]]:
+    """v1 validation plus the residual columns: 0 <= r_min <= r_nom <= r_max <= 1, the nominal
+    composition closes against the residual interval (1 - r_max <= sum(nom) <= 1 - r_min), and
+    the slab is non-empty (sum(min) <= 1 - r_min, sum(max) >= 1 - r_max)."""
+    rows = validate_csv(csv_path)
+    errors = []
+    for idx, row in enumerate(rows, start=2):
+        name = row["ingredient"].strip()
+        try:
+            lo, nom, hi = (parse_decimal(row.get(f"residual_{k}")) for k in ("min", "nom", "max"))
+        except ValueError as exc:
+            errors.append(f"Row {idx} ({name}) residual: {exc}")
+            continue
+        if not (0 <= lo <= nom <= hi <= 1):
+            errors.append(f"Row {idx} ({name}) residual: invalid bounds [{lo}, {nom}, {hi}]")
+        noms = sum(parse_decimal(row[f"{f}_nom"]) for f in COMPONENTIAL_FIELDS)
+        if not (1 - hi <= noms <= 1 - lo):
+            errors.append(f"Row {idx} ({name}): nominal sum {noms} outside [1 - r_max, 1 - r_min]")
+        mins = sum(parse_decimal(row[f"{f}_min"]) for f in COMPONENTIAL_FIELDS)
+        maxs = sum(parse_decimal(row[f"{f}_max"]) for f in COMPONENTIAL_FIELDS)
+        if not (mins <= 1 - lo and maxs >= 1 - hi):
+            errors.append(f"Row {idx} ({name}): empty slab (sum min {mins}, sum max {maxs})")
+    if errors:
+        raise ValueError("Phase 5 CSV validation failed:\n  " + "\n  ".join(errors))
+    return rows
+
+
+@dataclass(frozen=True)
+class SlabIngredient:
+    """Mirror of Lean `SlabIngredientBox`."""
+
+    ing: Ingredient
+    residual: tuple[Fraction, Fraction]
+
+
+def load_slab_ingredients(csv_path: Path) -> list[SlabIngredient]:
+    rows = validate_p5_csv(csv_path)
+    ings = load_ingredients(csv_path)
+    return [SlabIngredient(i, (Fraction(parse_decimal(r["residual_min"])),
+                               Fraction(parse_decimal(r["residual_max"]))))
+            for i, r in zip(ings, rows)]
+
+
+def box_upper(k, lo, hi) -> Fraction:
+    """Lean `boxUpper`."""
+    return sum(((ki * h) if ki >= 0 else (ki * l) for ki, l, h in zip(k, lo, hi)), Fraction(0))
+
+
+def slab_upper_vec(k, lo, hi, s_lo, s_hi) -> Fraction:
+    """Lean `slabUpper`: least dual value over lambda in {0} + {k_i}."""
+    def cand(lam):
+        return (lam * s_hi if lam >= 0 else lam * s_lo) + box_upper([ki - lam for ki in k], lo, hi)
+    best = cand(Fraction(0))
+    for lam in k:
+        best = min(best, cand(Fraction(lam)))
+    return best
+
+
+def slab_box(si: SlabIngredient):
+    i = si.ing
+    return ([i.fat[0], i.moisture[0], i.protein[0], i.salt[0]],
+            [i.fat[1], i.moisture[1], i.protein[1], i.salt[1]],
+            1 - si.residual[1], 1 - si.residual[0])
+
+
+def slab_upper(name: str, si: SlabIngredient) -> Fraction:
+    lo, hi, s_lo, s_hi = slab_box(si)
+    return slab_upper_vec([Fraction(c) for c in kappa(name, si.ing)], lo, hi, s_lo, s_hi)
+
+
+def slab_lower(name: str, si: SlabIngredient) -> Fraction:
+    lo, hi, s_lo, s_hi = slab_box(si)
+    return -slab_upper_vec([-Fraction(c) for c in kappa(name, si.ing)], lo, hi, s_lo, s_hi)
+
+
+def slab_line_valid(si: SlabIngredient) -> bool:
+    lo, hi, s_lo, s_hi = slab_box(si)
+    return (coupled_line_valid(si.ing) and 0 <= si.residual[0] <= si.residual[1] <= 1
+            and all(a <= b for a, b in zip(lo, hi)) and s_lo <= s_hi
+            and sum(lo) <= s_hi and s_lo <= sum(hi))
+
+
+def slab_rows(lim: Limits, ings: list[SlabIngredient]) -> list[tuple[list[Fraction], Fraction]]:
+    """Exact mirror of Lean `slabRow` (22 rows)."""
+    lo, hi = lim.y_lo, lim.y_hi
+    L, g, P = lim.max_fat_plus_aw, lim.group2_allowance, lim.max_poultry_excl_water
+
+    def row(f, rhs):
+        return ([Fraction(f(si)) for si in ings], Fraction(rhs))
+
+    ri = role_ind
+    rows = [
+        row(lambda s: 1, 1), row(lambda s: -1, -1),
+        row(lambda s: ri("skeletal_meat", s.ing), lim.min_skeletal_meat),
+        row(lambda s: -ri("poultry_meat", s.ing) - P * ri("water_ice", s.ing), -P),
+        row(lambda s: ri("seasoning", s.ing), lim.seasoning_target),
+        row(lambda s: -ri("seasoning", s.ing), -lim.seasoning_target),
+    ]
+    for y in (lo, hi):
+        rows.append(row(lambda s: -ri("binder_spi", s.ing), -(lim.max_spi * y)))
+    for y in (lo, hi):
+        rows.append(row(lambda s: -slab_upper("fat", s), -(lim.max_fat * y)))
+    for y in (lo, hi):
+        rows.append(row(lambda s: -slab_upper("branch1", s), -(1 + (L - 1) * y)))
+    for y in (lo, hi):
+        rows.append(row(lambda s: -slab_upper("branch2", s), -(1 + (L - 1 + 4 * g) * y)))
+    for y in (lo, hi):
+        rows.append(row(lambda s: slab_lower("protein", s), lim.min_protein * y))
+    for y in (lo, hi):
+        rows.append(row(lambda s: slab_lower("salt", s), lim.min_salt * y))
+    for y in (lo, hi):
+        rows.append(row(lambda s: -slab_upper("salt", s), -(lim.max_salt * y)))
+    for y in (lo, hi):
+        rows.append(row(lambda s: slab_lower("moisture", s), 1 - y))
+    assert len(rows) == ROBUST_M
+    return rows
+
+
+def lp_from_rows(rows, ings: list[SlabIngredient]) -> LP:
+    return LP([r[0] for r in rows], [r[1] for r in rows], [s.ing.cost for s in ings])
+
+
+def build_slab_robust_lp(lim: Limits, ings: list[SlabIngredient]) -> LP:
+    return lp_from_rows(slab_rows(lim, ings), ings)
+
+
+def nominal_slab(si: SlabIngredient) -> SlabIngredient:
+    return SlabIngredient(nominal_ingredient(si.ing), si.residual)
+
+
+def build_slab_nominal_lp(lim: Limits, ings: list[SlabIngredient], y_nom: Fraction) -> LP:
+    return build_slab_robust_lp(replace(lim, y_lo=y_nom, y_hi=y_nom), [nominal_slab(s) for s in ings])
+
+
+SCALE_M = 24
+SHIFT_FREE_ROWS = (0, 1, 4, 5)
+
+
+@dataclass(frozen=True)
+class Margins:
+    """Mirror of Lean `MarginSpec`."""
+
+    fat: Fraction
+    faw: Fraction
+    protein: Fraction
+    salt_lo: Fraction
+    salt_hi: Fraction
+    yield_lo: Fraction
+    yield_hi: Fraction
+
+
+DEFAULT_MARGINS = Margins(Fraction(25, 10000), Fraction(25, 10000), Fraction(25, 10000),
+                          Fraction(0), Fraction(0), Fraction(5, 1000), Fraction(5, 1000))
+DEFAULT_TAUS = [Fraction(5, 10000)] * 3 + [Fraction(1, 10000)] * 3
+DEFAULT_BAND = Fraction(5, 10000)
+DEFAULT_BATCH_KG = Fraction(100)
+
+
+def tighten_limits(lim: Limits, m: Margins) -> Limits:
+    """Mirror of Lean `tightenLimits`."""
+    return replace(lim, max_fat=lim.max_fat - m.fat, max_fat_plus_aw=lim.max_fat_plus_aw - m.faw,
+                   min_protein=lim.min_protein + m.protein, min_salt=lim.min_salt + m.salt_lo,
+                   max_salt=lim.max_salt - m.salt_hi, y_lo=lim.y_lo - m.yield_lo,
+                   y_hi=lim.y_hi + m.yield_hi)
+
+
+def real_rows(lim: Limits, ings: list[SlabIngredient], band: Fraction):
+    """Lean `realRow`: slab rows 0-21 plus realized seasoning band rows 22-23."""
+    rows = slab_rows(lim, ings)
+    seas = [role_ind("seasoning", s.ing) for s in ings]
+    rows.append((seas, lim.seasoning_target - band))
+    rows.append(([-v for v in seas], -(lim.seasoning_target + band)))
+    return rows
+
+
+def qabs(d: Fraction) -> Fraction:
+    return d if d >= 0 else -d
+
+
+def build_scale_slab_lp(lim: Limits, ings: list[SlabIngredient], taus, band: Fraction) -> LP:
+    """Mirror of Lean `buildScaleSlabLP` (24 rows; rows 0, 1, 4, 5 unshifted)."""
+    out = []
+    for i, (a, rhs) in enumerate(real_rows(lim, ings, band)):
+        shift = Fraction(0) if i in SHIFT_FREE_ROWS else sum(
+            (qabs(aj - rhs) * t for aj, t in zip(a, taus)), Fraction(0))
+        out.append((a, rhs + shift))
+    return lp_from_rows(out, ings)
+
+
+def lower_term(d, lo, hi):
+    return d * lo if d >= 0 else d * hi
+
+
+def plant_batch_failures(lim: Limits, ings: list[SlabIngredient], masses, taus=None,
+                         band=DEFAULT_BAND, batch=DEFAULT_BATCH_KG) -> list[int]:
+    """Mirror of Lean `checkPlantRows`: shifted rows whose worst weighing breaks the row."""
+    taus = DEFAULT_TAUS if taus is None else taus
+    fails = []
+    for i, (a, rhs) in enumerate(real_rows(lim, ings, band)):
+        if i in SHIFT_FREE_ROWS:
+            continue
+        worst = sum((lower_term(aj - rhs, m - batch * t, m + batch * t)
+                     for aj, m, t in zip(a, masses, taus)), Fraction(0))
+        if worst < 0:
+            fails.append(i)
+    return fails
+
+
+def check_plant_batch(lim: Limits, ings: list[SlabIngredient], masses, taus=None,
+                      band=DEFAULT_BAND, batch=DEFAULT_BATCH_KG) -> bool:
+    """Mirror of Lean `checkPlantBatch` (validity, exact target seasoning, positive minimum
+    total, every shifted row at the worst weighing)."""
+    taus = DEFAULT_TAUS if taus is None else taus
+    masses = [Fraction(m) for m in masses]
+    if len(masses) != len(ings) or len(taus) != len(ings):
+        return False
+    total = sum(masses)
+    if total <= 0 or not all(slab_line_valid(s) for s in ings) or any(m < 0 for m in masses):
+        return False
+    seas = sum((m for m, s in zip(masses, ings) if s.ing.role == "seasoning"), Fraction(0))
+    if seas / total != lim.seasoning_target:
+        return False
+    if sum((m - batch * t for m, t in zip(masses, taus)), Fraction(0)) <= 0:
+        return False
+    return not plant_batch_failures(lim, ings, masses, taus, band, batch)
+
+
+#: Phase 5 Case C5: beef moisture max widened with the Case C protein drop (SPEC.md §8.4).
+CASE_C5_BEEF_MOISTURE_MAX = Fraction(72, 100)
+#: Phase 5 0.1 kg plant batch sheets (SPEC.md §8.4), kg per 100 kg batch.
+BATCH_5B1 = [Fraction(v) for v in ("40.9", "32.6", "21.7", "1.7", "1.6", "1.5")]
+BATCH_5B2 = [Fraction(v) for v in ("43.8", "30.7", "20.7", "1.7", "1.6", "1.5")]
+
+
+def lean_slab(si: SlabIngredient) -> str:
+    return f"⟨{lean_ing(si.ing)}, ⟨{q(si.residual[0])}, {q(si.residual[1])}⟩⟩"
+
+
+def solve_exact(lp: LP) -> Certificate:
+    res = highs(lp)
+    if res.status != 0:
+        raise ValueError(f"LP not solved: {res.message}")
+    return exact_vertex(lp, res)
+
+
+def run_pipeline_phase5(csv_path: Path, emit: Path, v1_csv: Path = Path("data/sausage_ingredients.csv")) -> dict:
+    lim = DEFAULT_LIMITS
+    ings = load_slab_ingredients(csv_path)
+    if not all(slab_line_valid(s) for s in ings):
+        raise ValueError("Phase 5 slab line invalid")
+    v1 = load_ingredients(v1_csv)
+    if [s.ing for s in ings] != [replace(i, nominal=s.ing.nominal) for i, s in zip(v1, ings)] or \
+            [s.ing.nominal for s in ings] != [i.nominal for i in v1]:
+        raise ValueError("Phase 5 COA boxes / nominals differ from the v1 CSV")
+    y_nom = (lim.y_lo + lim.y_hi) / 2
+
+    # 5a slab optimum and nominal
+    slp = build_slab_robust_lp(lim, ings)
+    slab = solve_exact(slp)
+    nlp = build_slab_nominal_lp(lim, ings, y_nom)
+    nominal = solve_exact(nlp)
+    clp = build_coupled_robust_lp(lim, v1)
+    coupled = solve_exact(clp)
+    p4_lhs = mat_vec(clp.A, slab.x)
+    p4_failed = [i for i in range(ROBUST_M) if p4_lhs[i] < clp.b[i]]
+
+    # Case C rescue and Case C5
+    wide = [SlabIngredient(w, s.residual) for w, s in zip(widen(v1), ings)]
+    rescue = solve_exact(build_slab_robust_lp(lim, wide))
+    wide5 = [replace(s, ing=replace(s.ing, moisture=(s.ing.moisture[0], CASE_C5_BEEF_MOISTURE_MAX)))
+             if s.ing.name == "beef_80_20" else s for s in wide]
+    c5lp = build_slab_robust_lp(lim, wide5)
+    if highs(c5lp).status != 2:
+        raise ValueError("Case C5 is not infeasible")
+    c5ray = farkas_ray(c5lp)
+
+    # 5b scale-robust optima and plant batches
+    s1 = solve_exact(build_scale_slab_lp(lim, ings, DEFAULT_TAUS, DEFAULT_BAND))
+    tl = tighten_limits(lim, DEFAULT_MARGINS)
+    s2 = solve_exact(build_scale_slab_lp(tl, ings, DEFAULT_TAUS, DEFAULT_BAND))
+    for lim_, batch in ((lim, BATCH_5B1), (tl, BATCH_5B2)):
+        if not check_plant_batch(lim_, ings, batch):
+            raise ValueError(f"plant batch {batch} fails")
+    cost = [s.ing.cost for s in ings]
+    b1_cost = dot(cost, BATCH_5B1) / sum(BATCH_5B1)
+    b2_cost = dot(cost, BATCH_5B2) / sum(BATCH_5B2)
+    slab_masses = [x * DEFAULT_BATCH_KG for x in slab.x]
+    slab_scale_fails = plant_batch_failures(lim, ings, slab_masses)
+    slab_tight_fails = plant_batch_failures(tl, ings, slab_masses)
+
+    def text_of(tok: dict) -> str:
+        out = LEAN_TEMPLATE_P5
+        for k, v in tok.items():
+            out = out.replace(f"@@{k}@@", str(v))
+        if "@@" in out:
+            raise ValueError("unreplaced template token")
+        return out
+
+    text = text_of({
+        "ings": ",\n  ".join(lean_slab(s) for s in ings),
+        "noms": ", ".join(lean_comp(s.ing.nominal) for s in ings), "ynom": q(y_nom),
+        "slab": lean_cert(slab), "slab_obj": q(slab.obj), "slab_float": f"{float(slab.obj):.6f}",
+        "nominal": lean_cert(nominal), "nominal_obj": q(nominal.obj),
+        "por": q(slab.obj - nominal.obj), "por_float": f"{float(slab.obj - nominal.obj):.6f}",
+        "vs_coupled": q(coupled.obj - slab.obj), "vs_coupled_float": f"{float(coupled.obj - slab.obj):.6f}",
+        "p4_failed": "[" + ", ".join(str(i) for i in p4_failed) + "]",
+        "rescue": lean_cert(rescue), "rescue_obj": q(rescue.obj), "rescue_float": f"{float(rescue.obj):.6f}",
+        "c5_wmax": q(CASE_C5_BEEF_MOISTURE_MAX), "c5_ray": qlist(c5ray),
+        "s1": lean_cert(s1), "s1_obj": q(s1.obj), "s1_float": f"{float(s1.obj):.6f}",
+        "s2": lean_cert(s2), "s2_obj": q(s2.obj), "s2_float": f"{float(s2.obj):.6f}",
+        "b1": qlist(BATCH_5B1), "b1_cost": q(b1_cost), "b1_float": f"{float(b1_cost):.6f}",
+        "b2": qlist(BATCH_5B2), "b2_cost": q(b2_cost), "b2_float": f"{float(b2_cost):.6f}",
+    })
+    with emit.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return {"slab_obj": slab.obj, "nominal_obj": nominal.obj, "coupled_obj": coupled.obj,
+            "slab_x": slab.x, "p4_failed_rows": p4_failed, "rescue_obj": rescue.obj,
+            "rescue_x": rescue.x, "c5_ray": c5ray, "s1_obj": s1.obj, "s1_x": s1.x,
+            "s2_obj": s2.obj, "s2_x": s2.x, "b1_cost": b1_cost, "b2_cost": b2_cost,
+            "slab_scale_fails": slab_scale_fails, "slab_tight_fails": slab_tight_fails}
+
+
+LEAN_TEMPLATE_P5 = """-- GENERATED by python/solve_and_emit.py --emit-phase5 from data/sausage_ingredients_p5.csv.
+-- Do not edit by hand. Phase 5 (SPEC.md §8): every lot lies in its COA box with
+-- 1 - r.hi <= fat + moisture + protein + salt <= 1 - r.lo (non-measured residual r), plus
+-- operational margins, weighing tolerances and 0.1 kg plant batch sheets. Other scope as
+-- Witnesses.lean (moisture-only cook shrink, SPEC.md §5 exclusions). HiGHS only chooses a basis;
+-- exact rational certificates are rebuilt in Python and re-checked by the kernel.
+-- Units: costs are USD per kg of RAW batch (before cook shrink); batch sheets in kg.
+import RobustFormulation.OperationalMargins
+import RobustFormulation.Phase4Witnesses
+
+namespace RobustFormulation.Phase5Witnesses
+open RobustFormulation RobustFormulation.Witnesses RobustFormulation.Phase4Witnesses
+
+set_option maxHeartbeats 16000000
+
+/-- Slab ingredients from the Phase 5 CSV (order: beef, pork, water, SPI, salt, seasoning). -/
+def ings5 : List SlabIngredientBox := [
+  @@ings@@]
+
+def noms5 : List Comp := [@@noms@@]
+def yNom5 : Rat := @@ynom@@
+
+/-- The Phase 5 COA boxes, costs and nominals are exactly the v1 ones; only residuals are new. -/
+theorem ings5_boxes : ings5.map (·.ing) = Witnesses.ings := by decide +kernel
+theorem noms5_eq : noms5 = Witnesses.noms := by decide +kernel
+
+/-! ## Phase 5a: two-sided residual slab optimum (epsilon = 0) -/
+
+/-- Slab robust optimum: $@@slab_float@@/kg raw batch. -/
+def slabCert : PrimalDualCert := @@slab@@
+/-- Slab nominal optimum (point boxes, Y = 0.90). -/
+def slabNominalCert : PrimalDualCert := @@nominal@@
+
+theorem slabA_robust_optimal : checkSlabRobustOptimal L ings5 slabCert = true := by decide +kernel
+theorem slabA_nominal_optimal :
+    checkSlabRobustOptimal (nominalLimits L yNom5) (nominalSlabIngs ings5 noms5) slabNominalCert = true := by
+  decide +kernel
+
+/-- Designated slab Price of Robustness: `L`, `ings5`, `noms5`, `yNom5` fixed; epsilon = 0. -/
+def checkDesignatedSlabPoR (rob nom : PrimalDualCert) : Bool :=
+  checkSlabPriceOfRobustness L ings5 noms5 yNom5 rob nom
+
+theorem designated_slab_bindings : L = defaultFSISLimits ∧ yNom5 = @@ynom@@ := ⟨rfl, rfl⟩
+
+theorem slabA_designated_por_certified :
+    checkDesignatedSlabPoR slabCert slabNominalCert = true := by
+  decide +kernel
+
+theorem slabA_optimum : slabCert.primalObj = @@slab_obj@@ := by decide +kernel
+theorem slabA_nominal_matches_v1 : slabNominalCert.primalObj = nominalCert.primalObj := by
+  decide +kernel
+/-- Slab Price of Robustness = $@@por_float@@/kg raw batch. -/
+theorem slabA_price_of_robustness : slabCert.primalObj - slabNominalCert.primalObj = @@por@@ := by
+  decide +kernel
+/-- Phase 4 coupled optimum - Phase 5a slab optimum = $@@vs_coupled_float@@/kg raw batch. -/
+theorem slabA_vs_coupled : coupledRobustCert.primalObj - slabCert.primalObj = @@vs_coupled@@ := by
+  decide +kernel
+
+theorem slabA_min_cost :
+    ∀ x' : Vec, SlabEndpoints L (slabBlendOf ings5 x') →
+      slabLpCost ings5 (Vec.ofList slabCert.primal) ≤ slabLpCost ings5 x' :=
+  (checkSlabPriceOfRobustness_sound slabA_designated_por_certified).2.2.2.2.2.2.1
+
+/-! ## Separation: slab-verified, Phase 4 coupled-indeterminate -/
+
+def slabBlend : SlabBlend := slabBlendOf ings5 (Vec.ofList slabCert.primal)
+
+theorem separation_slab_verified : evaluateFrozenSlabBenchmark slabBlend = .verified := by
+  decide +kernel
+theorem separation_coupled_indeterminate :
+    evaluateFrozenCoupledBenchmark slabBlend.toBlend = .indeterminate := by
+  decide +kernel
+/-- On the Phase 4 coupled LP the slab optimum fails exactly rows @@p4_failed@@. -/
+theorem separation_coupled_failed_rows :
+    (List.range 22).filter (fun i => !decide ((buildCoupledRobustLP L ings).b i ≤
+      mulVec (buildCoupledRobustLP L ings).A 6 (Vec.ofList slabCert.primal) i)) = @@p4_failed@@ := by
+  decide +kernel
+
+theorem slabBlend_compliant : SlabCompliant L slabBlend :=
+  evaluateFrozenSlabBenchmark_verified_sound _ separation_slab_verified
+
+/-! ## Case C rescue: `Witnesses.widened` with the Phase 5 residuals -/
+
+/-- Attach the Phase 5 residual intervals (by position) to a list of COA boxes. -/
+def withResiduals (xs : List IngredientBox) : List SlabIngredientBox :=
+  List.zipWith (fun i s => ⟨i, s.residual⟩) xs ings5
+
+def widened5 : List SlabIngredientBox := withResiduals widened
+
+/-- Rescue optimum: $@@rescue_float@@/kg raw batch (beef protein floor 0.08 lifted to 0.128 by
+    the residual closure f + w + p >= 0.988). -/
+def rescueCert : PrimalDualCert := @@rescue@@
+
+theorem caseC_rescue_optimal : checkSlabRobustOptimal L widened5 rescueCert = true := by
+  decide +kernel
+theorem caseC_rescue_optimum : rescueCert.primalObj = @@rescue_obj@@ := by decide +kernel
+theorem caseC_rescue_verified :
+    evaluateFrozenSlabBenchmark (slabBlendOf widened5 (Vec.ofList rescueCert.primal)) = .verified := by
+  decide +kernel
+
+/-! ## Case C5: beef moisture max @@c5_wmax@@ on top of Case C, still infeasible -/
+
+def caseC5BeefMoistureMax : Rat := @@c5_wmax@@
+
+def widenedC5 : List SlabIngredientBox :=
+  widened5.map fun s =>
+    if s.ing.name = "beef_80_20" then
+      { s with ing := { s.ing with moisture := ⟨s.ing.moisture.lo, caseC5BeefMoistureMax⟩ } }
+    else s
+
+def caseC5Ray : FarkasCert := ⟨@@c5_ray@@⟩
+
+theorem caseC5_ray_checks :
+    checkFarkasIneq (buildSlabRobustLP L widenedC5).m (buildSlabRobustLP L widenedC5).n
+      (buildSlabRobustLP L widenedC5).A (buildSlabRobustLP L widenedC5).b caseC5Ray = true := by
+  decide +kernel
+theorem caseC5_no_slab_blend : ∀ x : Vec, ¬ SlabEndpoints L (slabBlendOf widenedC5 x) :=
+  slabRobustLP_farkas_sound caseC5_ray_checks
+theorem caseC5_verdict :
+    evaluateSlabWithFarkas L widenedC5 rescueCert.primal caseC5Ray = .infeasible := by
+  decide +kernel
+
+/-! ## Phase 5b-1: weighing tolerances (`defaultScale`) under `defaultFSISLimits` -/
+
+/-- Scale-robust continuous optimum: $@@s1_float@@/kg raw batch. -/
+def scaleCert : PrimalDualCert := @@s1@@
+
+theorem scale1_optimal : checkScaleSlabOptimal L ings5 defaultScale scaleCert = true := by
+  decide +kernel
+theorem scale1_optimum : scaleCert.primalObj = @@s1_obj@@ := by decide +kernel
+
+/-- 0.1 kg grid 100 kg batch sheet (kg): $@@b1_float@@/kg raw batch. -/
+def batch1 : List Rat := @@b1@@
+
+theorem batch1_verified : evaluatePlantBatch L ings5 defaultScale batch1 = .verified := by
+  decide +kernel
+theorem batch1_total : vsum 6 (Vec.ofList batch1) = 100 := by decide +kernel
+theorem batch1_cost :
+    vsum 6 (fun j => sRowOf (fun s => s.ing.costPerKg) ings5 j * Vec.ofList batch1 j) /
+      vsum 6 (Vec.ofList batch1) = @@b1_cost@@ := by
+  decide +kernel
+
+/-- Every weighing within ±50 g (majors) / ±10 g (minors) of the sheet, every slab lot and every
+    yield in [0.88, 0.92] is compliant with realized seasoning in [1.45%, 1.55%]. -/
+theorem batch1_sound :
+    ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
+        Vec.ofList batch1 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧
+        m j ≤ Vec.ofList batch1 j + defaultScale.batchMassKg * Vec.ofList defaultScale.taus j) →
+      SlabBandCompliant L defaultScale.seasoningBand
+        (slabBlendOf ings5 (fun j => m j / vsum ings5.length m)) :=
+  checkPlantBatch_sound (evaluatePlantBatch_verified_sound batch1_verified)
+
+/-! ## Phase 5b-2: guardbands (`defaultMargins`) + weighing tolerances -/
+
+def Lg : FSISLimits := tightenLimits L defaultMargins
+
+/-- Guardbanded scale-robust continuous optimum: $@@s2_float@@/kg raw batch. -/
+def guardCert : PrimalDualCert := @@s2@@
+
+theorem scale2_optimal : checkScaleSlabOptimal Lg ings5 defaultScale guardCert = true := by
+  decide +kernel
+theorem scale2_optimum : guardCert.primalObj = @@s2_obj@@ := by decide +kernel
+
+/-- 0.1 kg grid guardbanded 100 kg batch sheet (kg): $@@b2_float@@/kg raw batch. -/
+def batch2 : List Rat := @@b2@@
+
+theorem batch2_verified : evaluatePlantBatch Lg ings5 defaultScale batch2 = .verified := by
+  decide +kernel
+theorem batch2_total : vsum 6 (Vec.ofList batch2) = 100 := by decide +kernel
+theorem batch2_cost :
+    vsum 6 (fun j => sRowOf (fun s => s.ing.costPerKg) ings5 j * Vec.ofList batch2 j) /
+      vsum 6 (Vec.ofList batch2) = @@b2_cost@@ := by
+  decide +kernel
+/-- Still below the v1 independent-box optimum. -/
+theorem batch2_below_v1_box :
+    vsum 6 (fun j => sRowOf (fun s => s.ing.costPerKg) ings5 j * Vec.ofList batch2 j) /
+      vsum 6 (Vec.ofList batch2) < robustCert.primalObj := by
+  decide +kernel
+
+/-- The guardbanded sheet is compliant under the statutory `L`, for every weighing in tolerance,
+    every slab lot and every yield in [0.88, 0.92] (margin monotonicity). -/
+theorem batch2_statutory_sound :
+    ∀ m : Vec, (∀ j < ings5.length, 0 ≤ m j ∧
+        Vec.ofList batch2 j - defaultScale.batchMassKg * Vec.ofList defaultScale.taus j ≤ m j ∧
+        m j ≤ Vec.ofList batch2 j + defaultScale.batchMassKg * Vec.ofList defaultScale.taus j) →
+      SlabBandCompliant L defaultScale.seasoningBand
+        (slabBlendOf ings5 (fun j => m j / vsum ings5.length m)) := fun m hm =>
+  tightenLimits_monotone_band defaultMargins_nonneg
+    (checkPlantBatch_sound (evaluatePlantBatch_verified_sound batch2_verified) m hm)
+
+end RobustFormulation.Phase5Witnesses
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate ingredient COA intervals, solve the robust sausage LP, emit Lean witnesses."
@@ -1280,6 +1803,11 @@ def main() -> int:
                         help="Output path for the generated Lean 4 witness module.")
     parser.add_argument("--emit-phase4", type=Path, default=None, metavar="PATH",
                         help="Also emit the Phase 4 coupled witness module (Phase4Witnesses.lean).")
+    parser.add_argument("--emit-phase5", type=Path, default=None, metavar="PATH",
+                        help="Also emit the Phase 5 slab/margin/scale witness module from "
+                             "data/sausage_ingredients_p5.csv (Phase5Witnesses.lean).")
+    parser.add_argument("--csv-p5", type=Path, default=P5_CSV,
+                        help="Path to the Phase 5 residual CSV.")
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
@@ -1307,6 +1835,11 @@ def main() -> int:
         print(f"Saved vs v1 box {p4['saving']} = {float(p4['saving']):.6f} $/kg")
         print(f"Wrote {args.emit_phase4}")
         print(f"WARNING: {ROUNDING_WARNING}")
+    if args.emit_phase5 is not None:
+        p5 = run_pipeline_phase5(args.csv_p5, args.emit_phase5, v1_csv=args.csv)
+        for key in ("slab_obj", "rescue_obj", "s1_obj", "b1_cost", "s2_obj", "b2_cost"):
+            print(f"Phase 5 {key} {p5[key]} = {float(p5[key]):.6f} $/kg")
+        print(f"Wrote {args.emit_phase5}")
     return 0
 
 
