@@ -45,7 +45,7 @@ structure IngredientBox where
   protein : Interval
   salt : Interval
   costPerKg : Rat
-  deriving Repr
+  deriving Repr, DecidableEq
 
 /-- Constraints: regulatory (9 CFR 319.180(a) fat and fat + added water, 318.22(b) added water,
     424.21(c) SPI) plus house product specs (protein, salt, seasoning, skeletal-meat floor). -/

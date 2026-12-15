@@ -278,11 +278,13 @@ theorem checkPrimalDual_primalObj {m n : Nat} {A : Mat} {b c : Vec} {cert : Prim
   simp only [checkPrimalDual, Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.1.1.2
 
-/-- Optimal-certificate check bound to the canonical robust LP (never a caller matrix). -/
+/-- Optimal-certificate check bound to the canonical robust LP (never a caller matrix). The
+    certified blend must also pass full input validity (`checkValid`, P3-01). -/
 def checkRobustOptimal (lim : FSISLimits) (ings : List IngredientBox) (cert : PrimalDualCert) :
     Bool :=
   let lp := buildRobustLP lim ings
-  checkYieldGuard lim.cookYield && checkPrimalDual lp.m lp.n lp.A lp.b lp.c cert
+  checkValid lim (blendOf ings (Vec.ofList cert.primal)) &&
+    checkPrimalDual lp.m lp.n lp.A lp.b lp.c cert
 
 /-- A checked optimal certificate gives a robust blend whose cost is within `ε` of every blend
     over `ings` that meets `RobustEndpoints lim`, and `primalObj` is its exact cost. -/
@@ -293,7 +295,7 @@ theorem checkRobustOptimal_sound {lim : FSISLimits} {ings : List IngredientBox}
     ∀ x' : Vec, RobustEndpoints lim (blendOf ings x') →
       lpCost ings (Vec.ofList cert.primal) ≤ lpCost ings x' + cert.epsilon := by
   simp only [checkRobustOptimal, Bool.and_eq_true] at h
-  have hg := checkYieldGuard_sound _ h.1
+  have hg := checkValid_yieldGuard h.1
   have hs := checkPrimalDual_sound h.2
   refine ⟨robustLP_feasible_endpoints hg hs.1 hs.2.1, checkPrimalDual_primalObj h.2, ?_⟩
   intro x' hE'
@@ -321,6 +323,66 @@ theorem checkRealizes_sound : ∀ (b : Blend) (r : List Comp), checkRealizes b r
       simp only [checkRealizes, checkInBox, Bool.and_eq_true, decide_eq_true_eq] at h
       obtain ⟨⟨⟨⟨⟨⟨⟨⟨f1, f2⟩, w1⟩, w2⟩, p1⟩, p2⟩, s1⟩, s2⟩, hrest⟩ := h
       exact ⟨⟨⟨f1, f2⟩, ⟨w1, w2⟩, ⟨p1, p2⟩, ⟨s1, s2⟩⟩, checkRealizes_sound ls cs hrest⟩
+
+/-! ## Certified Price of Robustness (P3-01) -/
+
+/-- Every nominal composition lies in its own ingredient's COA box, one per ingredient. -/
+def checkNominalInBox : List IngredientBox → List Comp → Bool
+  | [], [] => true
+  | ing :: ings, c :: cs => checkInBox c ing && checkNominalInBox ings cs
+  | _, _ => false
+
+theorem checkRealizes_blendOf :
+    ∀ (ings : List IngredientBox) (noms : List Comp) (x : Vec),
+      checkRealizes (blendOf ings x) noms = checkNominalInBox ings noms
+  | [], [], _ => rfl
+  | [], _ :: _, _ => rfl
+  | _ :: _, [], _ => rfl
+  | ing :: ings, c :: cs, x => by
+      simp only [blendOf, checkRealizes, checkNominalInBox]
+      rw [checkRealizes_blendOf ings cs]
+
+/-- Nominal compositions inside the boxes are a realization of every blend over `ings`. -/
+theorem checkNominalInBox_realizes {ings : List IngredientBox} {noms : List Comp}
+    (h : checkNominalInBox ings noms = true) (x : Vec) : Realizes (blendOf ings x) noms :=
+  checkRealizes_sound _ _ (by rw [checkRealizes_blendOf]; exact h)
+
+/-- Price-of-Robustness check: nominal compositions in their COA boxes, nominal yield inside
+    the yield interval, both certificates `epsilon = 0`, both optimal on their canonical LPs,
+    and both certified blends valid. -/
+def checkPriceOfRobustness (lim : FSISLimits) (ings : List IngredientBox) (noms : List Comp)
+    (yNom : Rat) (rob nom : PrimalDualCert) : Bool :=
+  checkNominalInBox ings noms &&
+  decide (lim.cookYield.lo ≤ yNom) && decide (yNom ≤ lim.cookYield.hi) &&
+  decide (rob.epsilon = 0) && decide (nom.epsilon = 0) &&
+  checkRobustOptimal lim ings rob &&
+  checkRobustOptimal (nominalLimits lim yNom) (nominalIngs ings noms) nom
+
+/-- A passing check makes `rob.primalObj - nom.primalObj` an exact Price of Robustness: the
+    robust optimum over the COA box × yield interval minus the optimum at the in-box nominal
+    point and in-interval nominal yield. -/
+theorem checkPriceOfRobustness_sound {lim : FSISLimits} {ings : List IngredientBox}
+    {noms : List Comp} {yNom : Rat} {rob nom : PrimalDualCert}
+    (h : checkPriceOfRobustness lim ings noms yNom rob nom = true) :
+    (∀ x : Vec, Realizes (blendOf ings x) noms) ∧ inInterval yNom lim.cookYield ∧
+    rob.epsilon = 0 ∧ nom.epsilon = 0 ∧
+    RobustEndpoints lim (blendOf ings (Vec.ofList rob.primal)) ∧
+    rob.primalObj = lpCost ings (Vec.ofList rob.primal) ∧
+    (∀ x' : Vec, RobustEndpoints lim (blendOf ings x') →
+      lpCost ings (Vec.ofList rob.primal) ≤ lpCost ings x') ∧
+    RobustEndpoints (nominalLimits lim yNom)
+      (blendOf (nominalIngs ings noms) (Vec.ofList nom.primal)) ∧
+    nom.primalObj = lpCost (nominalIngs ings noms) (Vec.ofList nom.primal) ∧
+    (∀ x' : Vec, RobustEndpoints (nominalLimits lim yNom) (blendOf (nominalIngs ings noms) x') →
+      lpCost (nominalIngs ings noms) (Vec.ofList nom.primal) ≤
+        lpCost (nominalIngs ings noms) x') := by
+  simp only [checkPriceOfRobustness, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨hbox, hlo⟩, hhi⟩, her⟩, hen⟩, hr⟩, hn⟩ := h
+  have sr := checkRobustOptimal_sound hr
+  have sn := checkRobustOptimal_sound hn
+  refine ⟨checkNominalInBox_realizes hbox, ⟨hlo, hhi⟩, her, hen, sr.1, sr.2.1, ?_, sn.1, sn.2.1, ?_⟩
+  · intro x' hx'; have := sr.2.2 x' hx'; rw [her] at this; grind
+  · intro x' hx'; have := sn.2.2 x' hx'; rw [hen] at this; grind
 
 /-! ## Four-valued verdict with Farkas (`infeasible`) -/
 

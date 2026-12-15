@@ -53,7 +53,7 @@ structure Comp where
   moisture : Rat
   protein : Rat
   salt : Rat
-  deriving Repr
+  deriving Repr, DecidableEq
 
 /-- A realized composition lies inside an ingredient's COA box. -/
 def Comp.InBox (c : Comp) (ing : IngredientBox) : Prop :=

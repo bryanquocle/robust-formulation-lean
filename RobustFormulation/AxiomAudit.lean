@@ -39,3 +39,6 @@ import RobustFormulation.Witnesses
 #print axioms RobustFormulation.Witnesses.caseC_no_checkRobust_blend
 #print axioms RobustFormulation.Witnesses.caseD_rejected
 #print axioms RobustFormulation.Witnesses.tamper_rejected_by_canonical_lp
+-- Phase 3 remediation (P3-01)
+#print axioms RobustFormulation.checkNominalInBox_realizes
+#print axioms RobustFormulation.checkPriceOfRobustness_sound
