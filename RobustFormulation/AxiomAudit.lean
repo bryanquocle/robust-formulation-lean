@@ -42,3 +42,9 @@ import RobustFormulation.Witnesses
 -- Phase 3 remediation (P3-01)
 #print axioms RobustFormulation.checkNominalInBox_realizes
 #print axioms RobustFormulation.checkPriceOfRobustness_sound
+#print axioms RobustFormulation.Witnesses.caseA_price_of_robustness_certified
+#print axioms RobustFormulation.Witnesses.caseB_lot_mass_closed
+#print axioms RobustFormulation.Witnesses.caseB_yield_only_fails
+#print axioms RobustFormulation.Witnesses.caseB_coa_only_fails
+#print axioms RobustFormulation.Witnesses.caseC_widened_spec
+#print axioms RobustFormulation.Witnesses.caseD_identity

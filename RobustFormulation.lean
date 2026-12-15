@@ -5,4 +5,5 @@ import RobustFormulation.Checker
 import RobustFormulation.RobustLP
 import RobustFormulation.Phase2Regressions
 import RobustFormulation.Witnesses
+import RobustFormulation.Phase3Regressions
 import RobustFormulation.AxiomAudit
