@@ -986,5 +986,259 @@ class Phase6Gate3(unittest.TestCase):
         self.assertFalse(se.dairy_names_trimmed_distinct([raw, replace(raw, name=" raw_milk")]))
 
 
+CPG_CSV = REPO / "data" / "cpg_bar_ingredients.csv"
+
+
+def write_cpg_variant(edit) -> Path:
+    with CPG_CSV.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames
+        rows = list(reader)
+    rows = edit(rows)
+    write_variant.count += 1
+    tmp = Path(_TMP.name) / f"cpg_variant_{write_variant.count}.csv"
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return tmp
+
+
+class Phase7Ingestion(unittest.TestCase):
+    """CPG CSV contract, immutability and Lean-parity preflight (no solver needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = se.load_cpg_ingredients(CPG_CSV)
+        cls.L = se.DEFAULT_CPG_LIMITS
+        cls.T = list(se.DEFAULT_CPG_TAUS)
+        cls.B = list(se.CPG_BATCH_SHEET)
+
+    def test_csv_loads_and_matches_frozen(self):
+        self.assertEqual([s.name for s in self.S],
+                         ["rolled_oats", "chicory_inulin", "oat_hull_fiber", "cocoa_powder",
+                          "almond_butter", "brown_rice_syrup", "sea_salt"])
+        self.assertEqual(tuple(s.role for s in self.S), se.CANONICAL_CPG_ROLES)
+        self.assertTrue(all(sum(s.nominal) + s.residual_nom == 1 for s in self.S))
+        self.assertTrue(all(se.cpg_line_valid(s) for s in self.S))
+        self.assertEqual(tuple(self.S), se.FROZEN_CPG_INGREDIENTS)
+
+    def test_csv_rejections(self):
+        cases = {"closure": set_field(0, "unsat_fat_nom", "0.054"),
+                 "min > nom": set_field(0, "protein_min", "0.140"),
+                 "> 1": set_field(6, "residual_max", "1.2"),
+                 "cost": set_field(0, "cost_per_kg", "-1"),
+                 "role": set_field(0, "role", "whey"),
+                 "duplicate": set_field(1, "ingredient", "rolled_oats"),
+                 "number": set_field(0, "moisture_nom", "abc"),
+                 "sodium over ash": set_field(6, "sodium_max", "0.995")}
+        for name, edit in cases.items():
+            with self.assertRaises(ValueError, msg=name):
+                se.validate_cpg_csv(write_cpg_variant(lambda rows, e=edit: e(rows)))
+
+    def test_identifier_grammar(self):
+        for bad in ("rolled\\x5foats", 'rolled"oats', " rolled_oats", "rolled_oats ",
+                    "rolled\noats", "rolled\x01oats", "rolled\x7foats", ""):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.validate_cpg_csv(write_cpg_variant(set_field(0, "ingredient", bad)))
+
+        def nfc(rows):
+            rows[0]["ingredient"], rows[1]["ingredient"] = "caf\u00e9", "cafe\u0301"
+            return rows
+        with self.assertRaises(ValueError):
+            se.validate_cpg_csv(write_cpg_variant(nfc))
+        self.assertIn(r'"rolled\"\\oats"', se.lean_cpg(replace(self.S[0], name='rolled"\\oats')))
+
+    def test_decimal_precision_invariance(self):
+        tiny = set_field(0, "unsat_fat_nom", "0.053000000000000000000000000000000001")
+
+        def balanced(rows):
+            rows[0]["unsat_fat_nom"] = "0.053000000000000000000000000000000001"
+            rows[0]["sat_fat_nom"] = "0.011999999999999999999999999999999999"
+            return rows
+        bad, good = write_cpg_variant(tiny), write_cpg_variant(balanced)
+        for prec in (4, 28, 50):
+            with decimal.localcontext() as ctx:
+                ctx.prec = prec
+                with self.assertRaises(ValueError, msg=f"prec={prec}"):
+                    se.validate_cpg_csv(bad)
+                se.validate_cpg_csv(good)
+                self.assertEqual(tuple(se.load_cpg_ingredients(CPG_CSV)), se.FROZEN_CPG_INGREDIENTS)
+
+    def test_constants_immutable(self):
+        from dataclasses import FrozenInstanceError
+        with self.assertRaises(TypeError):
+            se.CPG_ROLES["whey"] = "whey"
+        with self.assertRaises(TypeError):
+            se.CPG_K["fat"] = ()
+        for v in se.CPG_K.values():
+            self.assertIsInstance(v, tuple)
+        for const in (se.DEFAULT_CPG_TAUS, se.CPG_BATCH_SHEET, se.CASE_D_CPG, se.FROZEN_CPG_INGREDIENTS,
+                      se.CANONICAL_CPG_ROLES, *se.CASE_D_CPG):
+            self.assertIsInstance(const, tuple)
+        for obj, field in ((se.DEFAULT_CPG_LABEL, "calories"), (se.DEFAULT_CPG_LIMITS, "min_salt"),
+                           (se.FROZEN_CPG_INGREDIENTS[0], "cost")):
+            with self.assertRaises(FrozenInstanceError):
+                setattr(obj, field, Fraction(0))
+        self.assertIsInstance(se.FROZEN_CPG_INGREDIENTS[0].comp, tuple)
+
+    def test_label_grid(self):
+        lab = se.DEFAULT_CPG_LABEL
+        self.assertTrue(se.cpg_label_valid(lab))
+        self.assertTrue(se.cpg_label_valid(replace(lab, calories=Fraction(25))))
+        for bad in (dict(calories=27), dict(calories=125), dict(calories=123),
+                    dict(total_fat=Fraction("2.3")), dict(sat_fat=Fraction(3)),
+                    dict(sodium_mg=117), dict(sodium_mg=145), dict(fiber=Fraction("5.6")),
+                    dict(serving=0)):
+            self.assertFalse(se.cpg_label_valid(replace(lab, **{k: Fraction(v) for k, v in bad.items()})),
+                             bad)
+        self.assertTrue(se.cpg_limits_valid(self.L))
+        self.assertFalse(se.cpg_limits_valid(replace(self.L, label=replace(lab, calories=Fraction(27)))))
+        self.assertFalse(se.cpg_limits_valid(replace(self.L, min_salt=Fraction(1, 50))))
+
+    def test_line_and_duplicates(self):
+        oats, salt = self.S[0], self.S[6]
+        self.assertFalse(se.cpg_line_valid(replace(salt, sodium=(Fraction("0.385"), Fraction("0.995")))))
+        self.assertFalse(se.cpg_line_valid(replace(oats, residual=(Fraction(1, 2), Fraction(3, 5)))))
+        self.assertFalse(se.cpg_line_valid(replace(oats, residual=(Fraction(0), Fraction(1, 1000)),
+                                                   comp=oats.comp[:3] + ((Fraction(2, 5), Fraction(47, 100)),)
+                                                   + oats.comp[4:])))
+        self.assertFalse(se.cpg_line_valid(replace(oats, name=" \t ")))
+        self.assertFalse(se.cpg_line_valid(replace(oats, role="whey")))
+        pad = replace(oats, name="rolled_oats ")
+        self.assertTrue(se.cpg_duplicates_consistent([oats, pad]))
+        self.assertFalse(se.cpg_duplicates_consistent([oats, replace(pad, cost=Fraction(1, 10))]))
+        self.assertTrue(se.cpg_names_trimmed_distinct(self.S))
+        self.assertFalse(se.cpg_names_trimmed_distinct(self.S + [pad]))
+
+    def test_batch_tiers_and_rejections(self):
+        L, S, T, B = self.L, self.S, self.T, self.B
+        self.assertEqual(sum(B), 500)
+        self.assertTrue(se.check_cpg_batch(L, S, B))
+        self.assertTrue(se.check_designated_cpg_batch(L, S, B))
+        self.assertTrue(se.check_frozen_cpg_batch_sheet(S, B))
+        self.assertEqual(se.cpg_batch_failures(L, S, B), [])
+        pad = replace(S[0], name="rolled_oats ")
+        off = [Fraction("290.35"), Fraction("17.25")] + B[2:]
+        neg = [Fraction(293)] + B[1:6] + [Fraction("-0.1")]
+        perm = [S[1], S[0]] + S[2:]
+        rejects = {
+            "negative taus": lambda: se.check_cpg_batch(L, S, B, [-t for t in T]),
+            "negative batch": lambda: se.check_cpg_batch(L, S, B, batch=-500),
+            "negative masses": lambda: se.check_cpg_batch(L, S, neg),
+            "short taus": lambda: se.check_cpg_batch(L, S, B, T[:-1]),
+            "long masses": lambda: se.check_cpg_batch(L, S, B + [0]),
+            "short masses": lambda: se.check_cpg_batch(L, S, B[:-1]),
+            "off grid designated": lambda: se.check_designated_cpg_batch(L, S, off),
+            "off grid frozen": lambda: se.check_frozen_cpg_batch_sheet(S, off),
+            "permuted designated": lambda: se.check_designated_cpg_batch(L, perm, [B[1], B[0]] + B[2:]),
+            "relaxed designated": lambda: se.check_designated_cpg_batch(
+                replace(L, min_grain=Fraction(39, 100)), S, B),
+            "swapped designated": lambda: se.check_designated_cpg_batch(L, S, B, T[::-1]),
+            "alias designated": lambda: se.check_designated_cpg_batch(
+                L, S[:6] + [replace(S[6], name="rolled_oats ")], B),
+            "alias frozen": lambda: se.check_frozen_cpg_batch_sheet(S + [pad], B + [0]),
+            "clash generic": lambda: se.check_cpg_batch(L, S + [replace(pad, cost=Fraction(1, 10))],
+                                                        B + [0], T + [Fraction(1, 1000)]),
+        }
+        for name, fn in rejects.items():
+            self.assertFalse(fn(), name)
+        self.assertEqual(sum(off), 500)
+        self.assertTrue(se.check_cpg_batch(replace(L, min_grain=Fraction(39, 100)), S, B))
+        self.assertTrue(se.cpg_batch_inputs_valid(L, S + [pad], B + [0], T + [Fraction(1, 1000)], 500))
+
+    def test_preflight_raises(self):
+        L, S, T, B = self.L, self.S, self.T, self.B
+        bad = replace(L, label=replace(L.label, sodium_mg=Fraction(117)))
+        for taus, lim, ss in ((T[:-1], L, S), (T + [0], L, S), ([-t for t in T], L, S),
+                              (T, bad, S), (T + [0], L, S + [replace(S[0], cost=Fraction(0))])):
+            with self.assertRaises(ValueError):
+                se.build_cpg_scale_lp(lim, ss, taus)
+            with self.assertRaises(ValueError):
+                se.cpg_batch_failures(lim, ss, B + [0] * (len(ss) - 7), taus)
+
+    def test_fiber_minimal_lots(self):
+        for s in self.S:
+            lot = se.min_fiber_lot(s)
+            self.assertTrue(all(lo <= v <= hi for v, (lo, hi) in zip(lot, s.comp)))
+            self.assertTrue(1 - s.residual[1] <= sum(lot) <= 1 - s.residual[0])
+
+    def test_cpg_module_imports(self):
+        text = (REPO / "RobustFormulation" / "CpgLabeling.lean").read_text(encoding="utf-8")
+        imports = [l for l in text.splitlines() if l.startswith("import ")]
+        self.assertEqual(imports, ["import RobustFormulation.SlabCore",
+                                   "import RobustFormulation.Checker"])
+        for banned in ("FSISLimits", "IngredientBox", "DairyLimits", "DairyStream", "Witnesses",
+                       "Phase6Witnesses"):
+            self.assertNotIn(banned, text)
+        for mod in ("BoxRobust", "RobustLP", "CoupledSimplex", "ResidualSlab", "OperationalMargins",
+                    "DairyStandardization", "Regressions"):
+            self.assertNotIn(f"RobustFormulation.{mod}", text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit"):
+            self.assertNotIn(bad, text)
+
+
+@unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
+class Phase7Pipeline(unittest.TestCase):
+    """SPEC.md §10 exact targets, byte identity across all five witness files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P7_a.lean"
+        cls.out = se.run_pipeline_phase7(CPG_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_ten_exact_targets(self):
+        o = self.out
+        self.assertEqual(o["nominal_obj"], Fraction(852307, 380000))
+        self.assertEqual(o["box_obj"], Fraction(8435529, 3595000))
+        self.assertEqual(o["box_por"], Fraction(28291471, 273220000))
+        self.assertEqual(o["slab_obj"], Fraction(2111917, 907200))
+        self.assertEqual(o["slab_por"], Fraction(36644437, 430920000))
+        self.assertEqual(o["saving"], Fraction(301851469, 16306920000))
+        self.assertEqual(o["box_failed_rows"], [9])
+        self.assertGreater(sum(o["tight_ray"]), 0)
+        self.assertEqual(o["tight_obj"], Fraction(9915709, 3546250))
+        self.assertEqual(o["scale_obj"], Fraction(156080833029, 65590000000))
+        self.assertTrue(o["exact_domain"])
+        self.assertEqual(o["batch_cost"], Fraction(119137, 50000))
+        self.assertEqual(o["worst_protein"], Fraction(800172, 250025))
+        self.assertEqual(o["worst_protein"] - Fraction(16, 5), Fraction(92, 250025))
+        self.assertEqual(o["slab_x"], [Fraction(661, 1120), Fraction(29833, 907200), Fraction(2, 25),
+                                       Fraction(1, 20), Fraction(1, 50), Fraction(11, 50),
+                                       Fraction(899, 129600)])
+
+    def test_cases(self):
+        o = self.out
+        self.assertEqual(o["b1_obj"], Fraction(1689449, 760000))
+        self.assertEqual(o["b1_fiber"], Fraction(28, 5))
+        self.assertEqual(o["b2_fiber"], Fraction(382949, 76000))
+        self.assertEqual(o["slab_fiber"], Fraction(6))
+        self.assertGreater(sum(o["case_c_ray"]), 0)
+        self.assertEqual(o["case_d_failed_rows"], [[8, 10, 11, 16, 17], [10, 11]])
+
+    def test_emitted_text(self):
+        for needle in ("def checkDesignatedCpgPoR (rob nom : PrimalDualCert) : Bool :=",
+                       "checkCpgSlabPoR Lcpg bars7 nomsCpg rob nom",
+                       "theorem cpg_designated_por_certified", "theorem cpg_batch_sound",
+                       "0.368 mg per bar", "def checkFrozenCpgBatchSheet", "21 CFR 101.9"):
+            self.assertIn(needle, self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit", "@@"):
+            self.assertNotIn(bad, self.text)
+
+    def test_regeneration_byte_identical_all_five(self):
+        jobs = (("Witnesses.lean", lambda o: se.run_pipeline(GOOD_CSV, o)),
+                ("Phase4Witnesses.lean", lambda o: se.run_pipeline_phase4(GOOD_CSV, o)),
+                ("Phase5Witnesses.lean", lambda o: se.run_pipeline_phase5(P5_CSV, o, v1_csv=GOOD_CSV)),
+                ("Phase6Witnesses.lean", lambda o: se.run_pipeline_phase6(DAIRY_CSV, o)),
+                ("Phase7Witnesses.lean", lambda o: se.run_pipeline_phase7(CPG_CSV, o)))
+        for name, fn in jobs:
+            a, b = Path(_TMP.name) / f"p7g1_{name}", Path(_TMP.name) / f"p7g2_{name}"
+            fn(a)
+            fn(b)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+            self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
+
+
 if __name__ == "__main__":
     unittest.main()
