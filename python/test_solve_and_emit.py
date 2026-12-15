@@ -2029,5 +2029,296 @@ class Phase8Gate3Pipeline(unittest.TestCase):
             self.assertNotIn(bad, self.text)
 
 
+
+# ---------------------------------------------------------------------------
+# Phase 8.1: Track E operational guardbands (SPEC.md §12)
+# ---------------------------------------------------------------------------
+
+WITNESS_FILES_P81 = WITNESS_FILES + ("Phase8_1Witnesses.lean",)
+P81_NEW_MODULES = ("BioOperational.lean", "Phase8_1Witnesses.lean", "Phase8_1Regressions.lean")
+
+
+class Phase8_1Tests(unittest.TestCase):
+    """Import isolation, Day-1 Gate-3 guards and Lean-parity mirrors (no solver needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.S = tuple(se.load_bio_stocks(BIO_CSV))
+        cls.L = se.SPHERE_2018_BIO_LIMITS
+        cls.C = tuple(se.RESILIENT_CAPS)
+        cls.B = tuple(se.OP_GUARD_DEPOT_SHEET)
+        cls.op = se.DEFAULT_BIO_OP_SPEC
+
+    forms = staticmethod(Phase8Gate3.forms)
+
+    def test_bio_op_module_imports(self):
+        text = (REPO / "RobustFormulation" / "BioOperational.lean").read_text(encoding="utf-8")
+        imports = [l for l in text.splitlines() if l.startswith("import ")]
+        self.assertEqual(imports, ["import RobustFormulation.SlabCore",
+                                   "import RobustFormulation.Checker",
+                                   "import RobustFormulation.BiosecurityRation"])
+        for banned in ("FSISLimits", "IngredientBox", "DairyLimits", "DairyStream", "CpgLimits",
+                       "CpgIngredient", "Witnesses", "Regressions"):
+            self.assertNotIn(banned, text)
+        for mod in ("BoxRobust", "RobustLP", "CoupledSimplex", "ResidualSlab", "OperationalMargins",
+                    "DairyStandardization", "CpgLabeling"):
+            self.assertNotIn(f"RobustFormulation.{mod}", text)
+        for name in P81_NEW_MODULES:
+            body = (REPO / "RobustFormulation" / name).read_text(encoding="utf-8")
+            for bad in ("sorry", "native_decide", "ofReduceBool", "admit"):
+                self.assertNotIn(bad, body, name)
+        root = (REPO / "RobustFormulation.lean").read_text(encoding="utf-8")
+        for name in P81_NEW_MODULES:
+            self.assertIn(f"import RobustFormulation.{name[:-5]}", root)
+
+    def test_slots_and_immutable(self):
+        for obj in (se.DEFAULT_BIO_MARGINS, se.ZERO_BIO_MARGINS, se.DEFAULT_BIO_OP_SPEC):
+            with self.assertRaises(TypeError):
+                vars(obj)
+            self.assertFalse(hasattr(obj, "__dict__"))
+        with self.assertRaises(Exception):
+            se.DEFAULT_BIO_OP_SPEC.delta_p = F(0)
+        with self.assertRaises(Exception):
+            se.DEFAULT_BIO_MARGINS.margin_kcal = F(0)
+        op = replace(se.DEFAULT_BIO_OP_SPEC, delta_p=F(1, 10))
+        self.assertEqual(op.delta_p, F(1, 10))
+        self.assertEqual(se.DEFAULT_BIO_OP_SPEC.delta_p, F(1, 20))
+        self.assertEqual(hash(se.DEFAULT_BIO_OP_SPEC), hash(replace(se.DEFAULT_BIO_OP_SPEC)))
+        for const in (se.RESILIENT_CAPS, se.RESILIENT_DEPOT.taus, se.OP_GUARD_DEPOT_SHEET,
+                      se.P81_SLACK_ROWS):
+            self.assertIsInstance(const, tuple)
+
+    def test_default_values_match_lean(self):
+        m = se.DEFAULT_BIO_MARGINS
+        self.assertEqual((m.margin_kcal, m.margin_prot_share, m.margin_fat_share,
+                          m.margin_lysine_g, m.margin_vit_a_ug, m.margin_don_ug, m.margin_cap_kg),
+                         (F(25), F(1, 200), F(1, 200), F(0), F(20), F(3), F(1, 200)))
+        self.assertEqual((self.op.fib_max, self.op.delta_p), (F(2000), F(1, 20)))
+        self.assertEqual(self.C, (F(7, 20), F(7, 20), F(3, 20), F(2, 25), F(1, 20), F(1, 100),
+                                  F(3, 50)))
+        self.assertEqual(se.RESILIENT_DEPOT.batch_persons, F(1000))
+        self.assertEqual(sum(self.B, F(0)), F(6007, 10))
+        lean = (REPO / "RobustFormulation" / "BioOperational.lean").read_text(encoding="utf-8")
+        for needle in ("def resilientCaps : List Rat := [7/20, 7/20, 3/20, 2/25, 1/20, 1/100, 3/50]",
+                       "def defaultBioOpSpec : BioOpSpec := ⟨2000, 1/20, defaultBioMargins⟩"):
+            self.assertIn(needle, lean)
+
+    def test_tightened_limits_formulas(self):
+        tl = se.tighten_bio_op_limits(self.L, self.op)
+        d = F(1, 20)
+        self.assertEqual(tl.min_kcal, (self.L.min_kcal + 25) / (1 - d))
+        self.assertEqual(tl.max_don_ug, (self.L.max_don_ug - 3) / (1 + d))
+        self.assertEqual(tl.max_vit_a_ug, self.L.max_vit_a_ug / (1 + d))
+        self.assertEqual(tl.min_vit_a_ug, (self.L.min_vit_a_ug + 20) / (1 - d))
+        self.assertEqual(tl.min_prot_share, self.L.min_prot_share + F(1, 200))
+        self.assertEqual(tl.max_ration_kg, self.L.max_ration_kg)
+        self.assertEqual(tl.min_ration_kg, self.L.min_ration_kg)
+        zero = se.unbuffered_op_spec(0, 0)
+        self.assertEqual(se.tighten_bio_op_limits(self.L, zero), self.L)
+        self.assertEqual(se.tighten_bio_caps(self.C, 0), self.C)
+
+    def test_cap_buffer_never_clamps(self):
+        thin = self.C[:6] + (F(1, 400),)
+        tight = se.tighten_bio_caps(thin, F(1, 200))
+        self.assertEqual(tight[6], F(-1, 400))
+        self.assertEqual(se.tighten_bio_caps((F(0),) * 7, F(1, 200)), (F(0),) * 7)
+        self.assertFalse(se.bio_op_valid(self.L, thin, self.op))
+        self.assertTrue(se.bio_op_valid(self.L, self.C, self.op))
+        self.assertEqual(se.evaluate_bio_op(self.L, thin, self.op, self.S, [F(1, 10)] * 7),
+                         "invalid")
+        with self.assertRaises(ValueError):
+            se.build_bio_op_lp(self.L, thin, self.op, self.S)
+        self.assertFalse(se.check_bio_op_depot_batch(self.L, thin, self.op, self.S,
+                                                     se.RESILIENT_DEPOT, self.B))
+
+    def test_invalid_specs_rejected(self):
+        bad = [replace(self.op, delta_p=F(1)), replace(self.op, delta_p=F(-1)),
+               replace(self.op, fib_max=F(-1)), replace(self.op, delta_p=F(3, 2))]
+        for f in se.BioMargins.__slots__:
+            bad.append(replace(self.op, margins=replace(se.DEFAULT_BIO_MARGINS, **{f: F(-1)})))
+        for op in bad:
+            self.assertFalse(se.bio_op_spec_valid(op), op)
+            self.assertFalse(se.bio_op_valid(self.L, self.C, op), op)
+            with self.assertRaises(ValueError):
+                se.tighten_bio_op_limits(self.L, op)
+            self.assertEqual(se.evaluate_bio_op(self.L, self.C, op, self.S, [F(1, 10)] * 7),
+                             "invalid")
+        for junk in (None, "spec", (F(2000), F(1, 20)), 7):
+            self.assertFalse(se.bio_op_spec_valid(junk))
+        self.assertFalse(se.bio_margins_valid("margins"))
+        don = replace(self.op, margins=replace(se.DEFAULT_BIO_MARGINS, margin_don_ug=F(61)))
+        self.assertTrue(se.bio_op_spec_valid(don))
+        self.assertFalse(se.bio_op_valid(self.L, self.C, don))
+
+    def test_no_zero_padding_or_length_bypass(self):
+        L, C, S, op = self.L, list(self.C), list(self.S), self.op
+        with self.assertRaises(ValueError):
+            se.bio_op_rows(L, C[:3], op, S)
+        with self.assertRaises(ValueError):
+            se.bio_op_rows(L, C + [F(1)], op, S)
+        with self.assertRaises(ValueError):
+            se.bio_op_failed_rows(L, C, op, S, [F(1, 10)] * 8)
+        with self.assertRaises(ValueError):
+            se.bio_op_failed_rows(L, C, op, S, [F(1, 10)] * 6)
+        self.assertEqual(se.evaluate_bio_op(L, C, op, S, [F(1, 10)] * 8), "invalid")
+        self.assertEqual(se.evaluate_bio_op(L, C, op, S, [F(1, 10)] * 6), "invalid")
+        self.assertFalse(se.check_bio_op_depot_batch(L, C, op, S, se.RESILIENT_DEPOT,
+                                                     list(self.B) + [0]))
+        self.assertFalse(se.check_frozen_op_depot_sheet(S, list(self.B)[:6]))
+        with self.assertRaises(ValueError):
+            se.bio_op_depot_slacks(L, C, op, S, se.RESILIENT_DEPOT, list(self.B)[:6])
+
+    def test_rejects_strings_and_non_iterables(self):
+        L, C, S, op = self.L, list(self.C), list(self.S), self.op
+        for bad in ("0.35", b"0.35", 7, None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.bio_op_rows(L, bad, op, S)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.evaluate_bio_op(L, C, op, S, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                se.tighten_bio_caps(bad, 0)
+        with self.assertRaises(ValueError):
+            se.check_frozen_op_depot_sheet(S, ["x"] * 7)
+
+    def test_any_iterable_materialized_once(self):
+        L, C, S, B, op = self.L, self.C, self.S, self.B, self.op
+        ref_lp = se.build_bio_op_lp(L, list(C), op, list(S))
+        ref_rows = se.bio_op_rows(L, list(C), op, list(S))
+        for mk_c in self.forms(C):
+            for mk_s in self.forms(S):
+                self.assertEqual(se.build_bio_op_lp(L, mk_c(), op, mk_s()), ref_lp)
+                self.assertEqual(se.bio_op_rows(L, mk_c(), op, mk_s()), ref_rows)
+                self.assertEqual(se.build_bio_op_scale_lp(L, mk_c(), op, mk_s(), se.RESILIENT_DEPOT),
+                                 se.build_bio_op_scale_lp(L, C, op, S, se.RESILIENT_DEPOT))
+                for mk_b in self.forms(B):
+                    self.assertTrue(se.check_bio_op_depot_batch(L, mk_c(), op, mk_s(),
+                                                                se.RESILIENT_DEPOT, mk_b()))
+                    self.assertTrue(se.check_designated_op_depot_batch(L, mk_c(), op, mk_s(),
+                                                                       se.RESILIENT_DEPOT, mk_b()))
+                    self.assertEqual(se.bio_op_depot_failures(L, mk_c(), op, mk_s(),
+                                                              se.RESILIENT_DEPOT, mk_b()), [])
+        for mk_s in self.forms(S):
+            for mk_b in self.forms(B):
+                self.assertTrue(se.check_frozen_op_depot_sheet(mk_s(), mk_b()))
+        xs = [b / 1000 for b in B]
+        ref = se.evaluate_bio_op(L, list(C), op, list(S), xs)
+        for mk_x in self.forms(xs):
+            self.assertEqual(se.evaluate_bio_op(L, C, op, iter(list(S)), mk_x()), ref)
+
+    def test_inputs_not_mutated(self):
+        C, S, B = list(self.C), list(self.S), list(self.B)
+        c0, s0, b0 = list(C), list(S), list(B)
+        se.check_designated_op_depot_batch(self.L, C, self.op, S, se.RESILIENT_DEPOT, B)
+        se.bio_op_depot_slacks(self.L, C, self.op, S, se.RESILIENT_DEPOT, B)
+        self.assertEqual((C, S, B), (c0, s0, b0))
+
+    def test_tier_mirrors(self):
+        L, C, S, B, op = self.L, self.C, self.S, self.B, self.op
+        unbuf = se.unbuffered_op_spec(2000, F(1, 20))
+        self.assertTrue(se.check_bio_op_depot_batch(L, C, unbuf, S, se.RESILIENT_DEPOT, B))
+        self.assertFalse(se.check_designated_op_depot_batch(L, C, unbuf, S, se.RESILIENT_DEPOT, B))
+        self.assertFalse(se.check_designated_op_depot_batch(se.DEFAULT_BIO_LIMITS, C, op, S,
+                                                            se.RESILIENT_DEPOT, B))
+        self.assertFalse(se.check_designated_op_depot_batch(L, se.BASELINE_CAPS, op, S,
+                                                            se.RESILIENT_DEPOT, B))
+        self.assertFalse(se.check_designated_op_depot_batch(L, C, op, S, se.DEFAULT_BIO_DEPOT, B))
+        off_grid = list(B)
+        off_grid[0] += F(1, 100)
+        self.assertFalse(se.check_designated_op_depot_batch(L, C, op, S, se.RESILIENT_DEPOT,
+                                                            off_grid))
+        self.assertFalse(se.check_frozen_op_depot_sheet(S[::-1], B))
+        # The Phase 8 Sphere sheet fails rows [2, 3, 6, 8] under ±5% with baseline caps.
+        self.assertEqual(se.bio_op_depot_failures(L, se.BASELINE_CAPS, unbuf, S,
+                                                  se.DEFAULT_BIO_DEPOT,
+                                                  se.SPHERE_2018_DEPOT_SHEET),
+                         [2, 3, 6, 8])
+
+
+class Phase8_1Pipeline(unittest.TestCase):
+    """SPEC.md §12.3 exact targets, single-pass emission and byte identity across all seven
+    witness files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = Path(_TMP.name) / "P81_a.lean"
+        cls.out = se.run_pipeline_phase8_1(BIO_CSV, cls.path)
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_nine_exact_targets(self):
+        o = self.out
+        self.assertEqual(o["fib_obj"], F(70956914784, 153820375375))
+        self.assertEqual(o["fib_por"], F(1499258518804010706, 194217782633127557375))
+        self.assertEqual(o["cliff2_rows"], [2, 3, 4, 6, 8, 12, 13, 17])
+        self.assertEqual(o["res2_obj"], F(4738604749783, 9988966728125))
+        self.assertEqual(o["res5_obj"], F(156609901651393, 312595899962500))
+        self.assertEqual(o["res5_scale_obj"], F(31833709962186283, 62519179992500000))
+        self.assertTrue(o["res5_deployable"])
+        self.assertTrue(all(x >= t for x, t in zip(o["res5_scale_x"], se.DEFAULT_BIO_DEPOT.taus)))
+        self.assertEqual(o["rescue5_obj"], F(5870674289371301, 10003068798800000))
+        self.assertEqual(o["cliff10_rows"], [2, 3, 6, 8, 10, 12, 13, 17])
+        self.assertEqual(o["guard_obj"], F(1382970729661884051, 2498262283685000000))
+        self.assertTrue(o["guard_deployable"])
+        self.assertEqual(o["sheet_cost"], F(277229, 500000))
+        self.assertEqual(o["sheet_total"], F(6007, 10))
+        self.assertEqual(o["slacks"], {2: F(5049551, 190000), 3: F(316531, 25000),
+                                       4: F(241274933, 1000000), 5: F(359001, 237500),
+                                       6: F(260553, 9500), 8: F(5003, 1750),
+                                       12: F(51, 10000), 13: F(51, 10000)})
+        self.assertEqual(o["sph_sheet_failed_rows"], [2, 3, 6, 8])
+        self.assertTrue(all(v >= 0 for v in o["cliff2_ray"]))
+        self.assertTrue(all(v >= 0 for v in o["cliff10_ray"]))
+
+    def test_emitted_text(self):
+        for needle in ("namespace RobustFormulation.Phase8_1Witnesses",
+                       "def fibOp : BioOpSpec := unbufferedOpSpec 2000 0",
+                       "def op5 : BioOpSpec := unbufferedOpSpec 2000 (1/20)",
+                       "theorem zeroOp_lp_eq_phase8", "theorem baseline_cliff_ray_checks",
+                       "theorem rescue_cliff_ray_checks", "theorem op_scale_deployable",
+                       "theorem op_guard_depot_sound", "def checkFrozenOpDepotSheet",
+                       "def evaluateFrozenOpDepotSheet", "theorem frozen_op_depot_verified",
+                       "from data/biosecurity_ration_stocks.csv."):
+            self.assertIn(needle, self.text)
+        for bad in ("sorry", "native_decide", "ofReduceBool", "admit", "@@"):
+            self.assertNotIn(bad, self.text)
+
+    def test_regeneration_byte_identical_all_seven(self):
+        jobs = (("Witnesses.lean", lambda o: se.run_pipeline(GOOD_CSV, o)),
+                ("Phase4Witnesses.lean", lambda o: se.run_pipeline_phase4(GOOD_CSV, o)),
+                ("Phase5Witnesses.lean", lambda o: se.run_pipeline_phase5(P5_CSV, o, v1_csv=GOOD_CSV)),
+                ("Phase6Witnesses.lean", lambda o: se.run_pipeline_phase6(DAIRY_CSV, o)),
+                ("Phase7Witnesses.lean", lambda o: se.run_pipeline_phase7(CPG_CSV, o)),
+                ("Phase8Witnesses.lean", lambda o: se.run_pipeline_phase8(BIO_CSV, o)),
+                ("Phase8_1Witnesses.lean", lambda o: se.run_pipeline_phase8_1(BIO_CSV, o)))
+        self.assertEqual(tuple(n for n, _ in jobs), WITNESS_FILES_P81)
+        for name, fn in jobs:
+            a, b = Path(_TMP.name) / f"p81g1_{name}", Path(_TMP.name) / f"p81g2_{name}"
+            fn(a)
+            fn(b)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+            self.assertEqual(a.read_bytes(), (REPO / "RobustFormulation" / name).read_bytes(), name)
+
+    def test_single_pass_emission_and_provenance(self):
+        for name in ("lot_@@sph0@@", "lot_@@foo@@"):
+            csv_path = write_bio_variant(set_field(0, "commodity", name))
+            out = Path(_TMP.name) / f"p81sp_{write_variant.count}.lean"
+            se.run_pipeline_phase8_1(csv_path, out)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn(f'⟨"{name}", .cerealWheat', text)
+            self.assertIn("CUSTOM CSV, differs from FROZEN_BIO_STOCKS", text)
+            self.assertNotIn("from data/biosecurity_ration_stocks.csv.", text.splitlines()[0])
+        self.assertNotIn("CUSTOM CSV", self.text)
+
+    def test_template_tokens_match(self):
+        import re
+        self.assertTrue(re.findall(r"@@([a-z0-9_]+)@@", se.LEAN_TEMPLATE_P8_1))
+        broken = se.LEAN_TEMPLATE_P8_1
+        try:
+            se.LEAN_TEMPLATE_P8_1 = broken + "\n-- @@unknown_token@@\n"
+            with self.assertRaises(ValueError):
+                se.run_pipeline_phase8_1(BIO_CSV, Path(_TMP.name) / "p81_broken.lean")
+        finally:
+            se.LEAN_TEMPLATE_P8_1 = broken
+
+
 if __name__ == "__main__":
     unittest.main()

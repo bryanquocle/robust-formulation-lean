@@ -5081,6 +5081,635 @@ end RobustFormulation.Phase8Witnesses
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase 8.1 (SPEC.md §12, Track E): operational guardbands, universal fiber energy
+# `e_fib ∈ [0, fibMax]` and individual portion heterogeneity `α ∈ [1 - δ_p, 1 + δ_p]`.
+# Mirrors RobustFormulation/BioOperational.lean. Trusted, not proved: portion scaling assumes
+# homogeneous batch mixing (every portion is `α / P` of the same blend; single-scoop
+# segregation or demixing is not modeled), plus every Phase 8 exclusion.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class BioMargins:
+    """Mirror of Lean `BioMargins` (per person-day guardbands). Manual `__slots__` (Python 3.9
+    has no `slots=True`): no live `__dict__`, so `vars()` raises `TypeError`."""
+
+    __slots__ = ("margin_kcal", "margin_prot_share", "margin_fat_share", "margin_lysine_g",
+                 "margin_vit_a_ug", "margin_don_ug", "margin_cap_kg")
+    margin_kcal: Fraction
+    margin_prot_share: Fraction
+    margin_fat_share: Fraction
+    margin_lysine_g: Fraction
+    margin_vit_a_ug: Fraction
+    margin_don_ug: Fraction
+    margin_cap_kg: Fraction
+
+
+@dataclass(frozen=True)
+class BioOpSpec:
+    """Mirror of Lean `BioOpSpec`: fiber energy range `[0, fib_max]` kcal/kg, portion band
+    `±delta_p` and guardbands. Manual `__slots__`."""
+
+    __slots__ = ("fib_max", "delta_p", "margins")
+    fib_max: Fraction
+    delta_p: Fraction
+    margins: BioMargins
+
+
+#: Mirror of Lean `zeroBioMargins` / `defaultBioMargins` / `defaultBioOpSpec`.
+ZERO_BIO_MARGINS = BioMargins(*(Fraction(0),) * 7)
+DEFAULT_BIO_MARGINS = BioMargins(Fraction(25), Fraction(1, 200), Fraction(1, 200), Fraction(0),
+                                 Fraction(20), Fraction(3), Fraction(1, 200))
+DEFAULT_BIO_OP_SPEC = BioOpSpec(Fraction(2000), Fraction(1, 20), DEFAULT_BIO_MARGINS)
+#: Mirror of Lean `resilientCaps` (kg/person-day) and `resilientDepot`.
+RESILIENT_CAPS = (Fraction(7, 20), Fraction(7, 20), Fraction(3, 20), Fraction(2, 25),
+                  Fraction(1, 20), Fraction(1, 100), Fraction(3, 50))
+RESILIENT_DEPOT = BioDepotSpec(Fraction(1000), (Fraction(1, 1000), Fraction(1, 1000),
+                                                Fraction(1, 1000), Fraction(1, 5000), Fraction(0),
+                                                Fraction(1, 50000), Fraction(1, 5000)))
+#: Designated guardbanded 1,000-person-day depot sheet on the 0.1 kg grid (kg; SPEC.md §12.3).
+OP_GUARD_DEPOT_SHEET = (Fraction(63, 2), Fraction(3439, 10), Fraction(1439, 10), Fraction(318, 5),
+                        Fraction(0), Fraction(17, 10), Fraction(161, 10))
+#: Phase 8.1 scenario bands.
+P81_FIB_MAX = Fraction(2000)
+P81_DELTA_2 = Fraction(1, 50)
+P81_DELTA_5 = Fraction(1, 20)
+P81_DELTA_10 = Fraction(1, 10)
+#: Rows reported with sheet slacks (energy, shares, lysine, vitamin A, DON, cornmeal and lentil
+#: caps), in Lean `bioOpDepotSlack` order.
+P81_SLACK_ROWS = (2, 3, 4, 5, 6, 8, 12, 13)
+
+
+def unbuffered_op_spec(fib_max, delta_p) -> BioOpSpec:
+    """Mirror of Lean `unbufferedOpSpec`: no guardbands."""
+    return BioOpSpec(Fraction(fib_max), Fraction(delta_p), ZERO_BIO_MARGINS)
+
+
+def _margin_values(m) -> tuple:
+    if not isinstance(m, BioMargins):
+        raise ValueError(f"margins must be BioMargins, not {type(m).__name__}")
+    try:
+        return tuple(Fraction(getattr(m, f)) for f in BioMargins.__slots__)
+    except (TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError("margins must be rational") from exc
+
+
+def bio_margins_valid(m) -> bool:
+    """Lean `checkBioMarginsValid`: every guardband non-negative. False on a malformed shape."""
+    try:
+        return all(v >= 0 for v in _margin_values(m))
+    except ValueError:
+        return False
+
+
+def bio_op_spec_valid(op) -> bool:
+    """Lean `checkBioOpSpecValid`: `0 <= fib_max`, `0 <= delta_p < 1`, non-negative margins.
+    False, never an exception, on a malformed shape."""
+    if not isinstance(op, BioOpSpec):
+        return False
+    try:
+        fib, dp = Fraction(op.fib_max), Fraction(op.delta_p)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return False
+    return fib >= 0 and 0 <= dp < 1 and bio_margins_valid(op.margins)
+
+
+def tighten_bio_caps(caps, buf) -> tuple:
+    """Lean `tightenBioCaps`: subtract `buf` from every positive cap, keep zero caps at zero.
+    A cap in `(0, buf)` goes negative (rejected downstream), never clamped to 0."""
+    caps, buf = _bio_fracs(caps, "caps"), Fraction(buf)
+    return tuple(Fraction(0) if c == 0 else c - buf for c in caps)
+
+
+def tighten_bio_op_limits(lim: BioLimits, op: BioOpSpec) -> BioLimits:
+    """Lean `tightenBioOpLimits`. Raises ValueError unless `bio_op_spec_valid(op)` (so the
+    `1 - delta_p` divisor is positive)."""
+    if not bio_op_spec_valid(op):
+        raise ValueError("invalid operational spec (fib_max, delta_p or margins)")
+    dp = Fraction(op.delta_p)
+    m = dict(zip(BioMargins.__slots__, _margin_values(op.margins)))
+    return replace(lim,
+                   min_kcal=(lim.min_kcal + m["margin_kcal"]) / (1 - dp),
+                   min_prot_share=lim.min_prot_share + m["margin_prot_share"],
+                   min_fat_share=lim.min_fat_share + m["margin_fat_share"],
+                   min_lysine_g=(lim.min_lysine_g + m["margin_lysine_g"]) / (1 - dp),
+                   min_vit_a_ug=(lim.min_vit_a_ug + m["margin_vit_a_ug"]) / (1 - dp),
+                   max_vit_a_ug=lim.max_vit_a_ug / (1 + dp),
+                   max_don_ug=(lim.max_don_ug - m["margin_don_ug"]) / (1 + dp),
+                   max_sugar_kg=lim.max_sugar_kg / (1 + dp))
+
+
+def bio_op_valid(lim: BioLimits, caps, op) -> bool:
+    """Lean `checkBioOpValid`: valid limits and caps, a valid spec, valid tightened limits and
+    tightened caps (a cap in `(0, margin_cap_kg)` fails here)."""
+    caps = _bio_fracs(caps, "caps")
+    if not (bio_limits_valid(lim) and all(c >= 0 for c in caps) and bio_op_spec_valid(op)):
+        return False
+    tight = tighten_bio_caps(caps, op.margins.margin_cap_kg)
+    return bio_limits_valid(tighten_bio_op_limits(lim, op)) and all(c >= 0 for c in tight)
+
+
+def bio_op_rows(lim: BioLimits, caps, op: BioOpSpec, ss):
+    """Exact mirror of Lean `bioOpRow`: `bio_rows` on the tightened limits and caps, with rows
+    3–4 (protein and fat energy shares) at fiber factor `fib_max`. Raises ValueError on an
+    invalid spec or unless there is exactly one cap per stock (never zero-padded)."""
+    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    if len(caps) != len(ss):
+        raise ValueError(f"need one stock cap per stock: {len(caps)} caps for {len(ss)} stocks")
+    tl = tighten_bio_op_limits(lim, op)
+    rows = bio_rows(tl, tighten_bio_caps(caps, op.margins.margin_cap_kg), ss)
+    fib = Fraction(op.fib_max)
+    rows[3] = ([b_slab_lower(bio_prot_share_k_with(tl.min_prot_share, fib), s) for s in ss],
+               Fraction(0))
+    rows[4] = ([b_slab_lower(bio_fat_share_k_with(tl.min_fat_share, fib), s) for s in ss],
+               Fraction(0))
+    return rows
+
+
+def require_bio_op(lim: BioLimits, caps, op, ss) -> None:
+    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    require_bio_stocks(lim, caps, ss)
+    if not bio_op_valid(lim, caps, op):
+        raise ValueError("invalid operational configuration (spec, margins, tightened limits or "
+                         "a positive cap below the cap buffer)")
+
+
+def build_bio_op_lp(lim: BioLimits, caps, op: BioOpSpec, ss) -> LP:
+    """Lean `buildBioOpSlabLP` (cost objective)."""
+    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    require_bio_op(lim, caps, op, ss)
+    rows = bio_op_rows(lim, caps, op, ss)
+    return LP([r[0] for r in rows], [r[1] for r in rows], [s.cost for s in ss])
+
+
+def build_bio_op_scale_lp(lim: BioLimits, caps, op: BioOpSpec, ss, depot: BioDepotSpec) -> LP:
+    """Lean `buildBioOpScaleLP`: every operational row shifted by `sum |A_ij| tau_j`; a closed
+    position's cap row is raised to 0 when the shifted value is not positive."""
+    ss, caps = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps")
+    require_bio_op(lim, caps, op, ss)
+    if not bio_depot_valid(ss, depot):
+        raise ValueError("invalid depot spec (batch, tolerance count or sign)")
+    taus = [Fraction(t) for t in depot.taus]
+    out = []
+    for i, (a, rhs) in enumerate(bio_op_rows(lim, caps, op, ss)):
+        v = rhs + sum((qabs(aj) * t for aj, t in zip(a, taus)), Fraction(0))
+        if i >= 11 and taus[i - 11] == 0 and v <= 0:
+            v = Fraction(0)
+        out.append((a, v))
+    return LP([r[0] for r in out], [r[1] for r in out], [s.cost for s in ss])
+
+
+def evaluate_bio_op(lim: BioLimits, caps, op, ss, xs) -> str:
+    """Mirror of Lean `evaluateBioOp` on `bioRationOf ss xs`."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
+    if not (len(xs) == len(ss) and all(x >= 0 for x in xs) and bio_stocks_valid(lim, caps, ss)
+            and bio_op_valid(lim, caps, op)):
+        return "invalid"
+    rows = bio_op_rows(lim, caps, op, ss)
+    lhs = mat_vec([r[0] for r in rows], list(xs))
+    return "verified" if all(v >= r[1] for v, r in zip(lhs, rows)) else "indeterminate"
+
+
+def bio_op_failed_rows(lim: BioLimits, caps, op, ss, xs) -> list[int]:
+    """Indices of the operational rows `xs` fails. Raises ValueError on invalid inputs or unless
+    there is exactly one amount per stock."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
+    require_bio_op(lim, caps, op, ss)
+    if len(xs) != len(ss):
+        raise ValueError(f"need one amount per stock: {len(xs)} amounts for {len(ss)} stocks")
+    rows = bio_op_rows(lim, caps, op, ss)
+    lhs = mat_vec([r[0] for r in rows], list(xs))
+    return [i for i, (v, r) in enumerate(zip(lhs, rows)) if v < r[1]]
+
+
+def check_bio_op_scale_deployable(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, xs) -> bool:
+    """Side conditions of Lean `checkBioOpScaleDeployable` on a scale primal (optimality is
+    checked in Lean): valid configuration, positive total, `tau_j <= x_j`, closed bins at 0."""
+    ss, caps, xs = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(xs, "amounts")
+    if not bio_op_valid(lim, caps, op):
+        return False
+    return check_bio_scale_deployable(lim, caps, ss, depot, xs)
+
+
+def bio_op_depot_inputs_valid(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> bool:
+    """Lean `checkBioOpDepotInputsValid`: `bio_depot_inputs_valid` plus `bio_op_valid`."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    return (bio_depot_inputs_valid(lim, caps, ss, depot, masses)
+            and bio_op_valid(lim, caps, op))
+
+
+def bio_op_depot_slacks(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> list:
+    """Lean `bioOpDepotSlack` for every row: worst-corner left side minus right-hand side.
+    Raises ValueError on malformed inputs."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    if not bio_op_depot_inputs_valid(lim, caps, op, ss, depot, masses):
+        raise ValueError("malformed operational depot inputs (see checkBioOpDepotInputsValid)")
+    p, taus = Fraction(depot.batch_persons), [Fraction(t) for t in depot.taus]
+    return [sum((lower_term(aj, m / p - t, m / p + t) for aj, m, t in zip(a, masses, taus)),
+                Fraction(0)) - rhs
+            for a, rhs in bio_op_rows(lim, caps, op, ss)]
+
+
+def bio_op_depot_failures(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> list[int]:
+    """Mirror of Lean `checkBioOpDepotRows`: rows with negative worst-corner slack."""
+    return [i for i, v in enumerate(bio_op_depot_slacks(lim, caps, op, ss, depot, masses)) if v < 0]
+
+
+def check_bio_op_depot_batch(lim: BioLimits, caps, op, ss, depot: BioDepotSpec, masses) -> bool:
+    """Mirror of Lean `checkBioOpDepotBatch` (Tier 1, generic)."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    if not bio_op_depot_inputs_valid(lim, caps, op, ss, depot, masses):
+        return False
+    return not bio_op_depot_failures(lim, caps, op, ss, depot, masses)
+
+
+def check_designated_op_depot_batch(lim: BioLimits, caps, op, ss, depot: BioDepotSpec,
+                                    masses) -> bool:
+    """Mirror of Lean `checkDesignatedOpDepotBatch` (Tier 2): `SPHERE_2018_BIO_LIMITS`,
+    `RESILIENT_CAPS`, `RESILIENT_DEPOT`, `DEFAULT_BIO_OP_SPEC`, canonical role order, distinct
+    non-blank trimmed names, the 0.1 kg grid and `check_bio_op_depot_batch`."""
+    ss, caps, masses = _bio_seq(ss, "stocks"), _bio_fracs(caps, "caps"), _bio_fracs(masses, "masses")
+    return (lim == SPHERE_2018_BIO_LIMITS and caps == RESILIENT_CAPS
+            and depot == RESILIENT_DEPOT and op == DEFAULT_BIO_OP_SPEC
+            and all(bio_commodity_shape_valid(s) for s in ss)
+            and tuple(s.role for s in ss) == CANONICAL_BIO_ROLES
+            and bio_names_trimmed_distinct(ss)
+            and all((m * 10).denominator == 1 for m in masses)
+            and check_bio_op_depot_batch(lim, caps, op, ss, depot, masses))
+
+
+def check_frozen_op_depot_sheet(ss, masses) -> bool:
+    """Mirror of Lean `checkFrozenOpDepotSheet` (Tier 3): the stocks must be exactly
+    `FROZEN_BIO_STOCKS` (Lean `stocks7`), then the designated check."""
+    ss, masses = _bio_seq(ss, "stocks"), _bio_fracs(masses, "masses")
+    return (ss == FROZEN_BIO_STOCKS and len(masses) == 7
+            and check_designated_op_depot_batch(SPHERE_2018_BIO_LIMITS, RESILIENT_CAPS,
+                                                DEFAULT_BIO_OP_SPEC, ss, RESILIENT_DEPOT, masses))
+
+
+def _active_rows(ray) -> list[int]:
+    return [i for i, v in enumerate(ray) if v != 0]
+
+
+def run_pipeline_phase8_1(csv_path: Path, emit: Path) -> dict:
+    import re
+    sph, base = SPHERE_2018_BIO_LIMITS, BASELINE_CAPS
+    ss = load_bio_stocks(csv_path)
+    fib_op = unbuffered_op_spec(P81_FIB_MAX, 0)
+    zero_op = unbuffered_op_spec(0, 0)
+    op2, op5, op10 = (unbuffered_op_spec(P81_FIB_MAX, d)
+                      for d in (P81_DELTA_2, P81_DELTA_5, P81_DELTA_10))
+    sph0 = solve_exact(build_bio_op_lp(sph, base, zero_op, ss))
+    fib = solve_exact(build_bio_op_lp(sph, base, fib_op, ss))
+    cliff2_lp = build_bio_op_lp(sph, base, op2, ss)
+    if highs(cliff2_lp).status != 2:
+        raise ValueError("baseline ±2% portion LP is not infeasible")
+    cliff2_ray = farkas_ray(cliff2_lp)
+    res2 = solve_exact(build_bio_op_lp(sph, RESILIENT_CAPS, op2, ss))
+    res5 = solve_exact(build_bio_op_lp(sph, RESILIENT_CAPS, op5, ss))
+    res5_scale = solve_exact(build_bio_op_scale_lp(sph, RESILIENT_CAPS, op5, ss, RESILIENT_DEPOT))
+    rescue5 = solve_exact(build_bio_op_lp(sph, RESCUE_CAPS, op5, ss))
+    cliff10_lp = build_bio_op_lp(sph, RESCUE_CAPS, op10, ss)
+    if highs(cliff10_lp).status != 2:
+        raise ValueError("rescue ±10% portion LP is not infeasible")
+    cliff10_ray = farkas_ray(cliff10_lp)
+    guard = solve_exact(build_bio_op_scale_lp(sph, RESILIENT_CAPS, DEFAULT_BIO_OP_SPEC, ss,
+                                              RESILIENT_DEPOT))
+    taus = list(RESILIENT_DEPOT.taus)
+    res5_deploy = check_bio_op_scale_deployable(sph, RESILIENT_CAPS, op5, ss, RESILIENT_DEPOT,
+                                                res5_scale.x)
+    guard_deploy = check_bio_op_scale_deployable(sph, RESILIENT_CAPS, DEFAULT_BIO_OP_SPEC, ss,
+                                                 RESILIENT_DEPOT, guard.x)
+    sheet = list(OP_GUARD_DEPOT_SHEET)
+    if not check_designated_op_depot_batch(sph, RESILIENT_CAPS, DEFAULT_BIO_OP_SPEC, ss,
+                                           RESILIENT_DEPOT, sheet):
+        raise ValueError("designated guardbanded depot sheet fails")
+    p = RESILIENT_DEPOT.batch_persons
+    sheet_cost = dot([s.cost for s in ss], sheet) / p
+    sheet_total = sum(sheet, Fraction(0))
+    all_slacks = bio_op_depot_slacks(sph, RESILIENT_CAPS, op5, ss, RESILIENT_DEPOT, sheet)
+    slacks = [all_slacks[i] for i in P81_SLACK_ROWS]
+    sph_sheet = list(SPHERE_2018_DEPOT_SHEET)
+    sph_sheet_failed = bio_op_depot_failures(sph, base, op5, ss, DEFAULT_BIO_DEPOT, sph_sheet)
+
+    def f6(v):
+        return f"{float(v):.6f}"
+
+    def rows(v):
+        return "[" + ", ".join(str(i) for i in v) + "]"
+    tok = {
+        "stocks": ",\n  ".join(lean_bio(s) for s in ss),
+        "sph0": lean_cert(sph0), "sph0_obj": q(sph0.obj), "sph0_float": f6(sph0.obj),
+        "fib": lean_cert(fib), "fib_obj": q(fib.obj), "fib_float": f6(fib.obj),
+        "fib_por": q(fib.obj - sph0.obj), "fib_por_float": f6(fib.obj - sph0.obj),
+        "cliff2_ray": qlist(cliff2_ray), "cliff2_rows": rows(_active_rows(cliff2_ray)),
+        "res2": lean_cert(res2), "res2_obj": q(res2.obj), "res2_float": f6(res2.obj),
+        "res5": lean_cert(res5), "res5_obj": q(res5.obj), "res5_float": f6(res5.obj),
+        "res5_scale": lean_cert(res5_scale), "res5_scale_obj": q(res5_scale.obj),
+        "res5_scale_float": f6(res5_scale.obj),
+        "rescue5": lean_cert(rescue5), "rescue5_obj": q(rescue5.obj),
+        "rescue5_float": f6(rescue5.obj),
+        "cliff10_ray": qlist(cliff10_ray), "cliff10_rows": rows(_active_rows(cliff10_ray)),
+        "guard": lean_cert(guard), "guard_obj": q(guard.obj), "guard_float": f6(guard.obj),
+        "sheet": qlist(sheet), "sheet_cost": q(sheet_cost), "sheet_float": f6(sheet_cost),
+        "sheet_total": q(sheet_total), "slack_rows": rows(P81_SLACK_ROWS), "slacks": qlist(slacks),
+        "sph_sheet_failed": rows(sph_sheet_failed),
+    }
+    if tuple(ss) == FROZEN_BIO_STOCKS:
+        tok["provenance"] = "data/biosecurity_ration_stocks.csv"
+    else:
+        tok["provenance"] = (f"{csv_path.name} (CUSTOM CSV, differs from FROZEN_BIO_STOCKS; "
+                             "stocks7 reflects caller inputs, not the frozen benchmark)")
+    pattern = re.compile(r"@@([a-z0-9_]+)@@")
+    placeholders = set(pattern.findall(LEAN_TEMPLATE_P8_1))
+    if placeholders != set(tok):
+        raise ValueError(f"template/token mismatch: missing {sorted(placeholders - set(tok))}, "
+                         f"unused {sorted(set(tok) - placeholders)}")
+    # Single pass over the template only: substituted text is never rescanned.
+    text = pattern.sub(lambda m: str(tok[m.group(1)]), LEAN_TEMPLATE_P8_1)
+    with emit.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return {"sph0_obj": sph0.obj, "fib_obj": fib.obj, "fib_por": fib.obj - sph0.obj,
+            "cliff2_ray": cliff2_ray, "cliff2_rows": _active_rows(cliff2_ray),
+            "res2_obj": res2.obj, "res5_obj": res5.obj, "res5_scale_obj": res5_scale.obj,
+            "res5_scale_x": res5_scale.x, "res5_deployable": res5_deploy,
+            "rescue5_obj": rescue5.obj, "cliff10_ray": cliff10_ray,
+            "cliff10_rows": _active_rows(cliff10_ray), "guard_obj": guard.obj,
+            "guard_x": guard.x, "guard_deployable": guard_deploy, "sheet_cost": sheet_cost,
+            "sheet_total": sheet_total, "slacks": dict(zip(P81_SLACK_ROWS, slacks)),
+            "sph_sheet_failed_rows": sph_sheet_failed}
+
+
+LEAN_TEMPLATE_P8_1 = """-- GENERATED by python/solve_and_emit.py --emit-phase8-1 from @@provenance@@.
+-- Do not edit by hand. Phase 8.1 (SPEC.md §12, Track E): operational guardbands, universal fiber
+-- energy `e_fib ∈ [0, 2000]` kcal/kg (FAO Food and Nutrition Paper 77: 2 kcal/g) and individual
+-- portion heterogeneity `α ∈ [1 - δ_p, 1 + δ_p]` on the untouched Phase 8 biosecurity ration.
+-- Limits are the Sphere Handbook 2018 profile `Lsphere` (550 µg RAE vitamin A); every Phase 8
+-- target and witness is unchanged.
+-- Trusted, not proved: portion scaling assumes homogeneous batch mixing (each portion is `α / P`
+-- of one blend; single-scoop segregation or demixing is not modeled), plus every Phase 8
+-- exclusion (supplier COA honesty and bulk mycotoxin sampling variance, modified DON,
+-- DIAAS / PDCAAS, cooking losses, water activity, micronutrients beyond vitamin A, a 60 kg
+-- reference adult, depot scoop errors outside ± P τ). COA intervals in
+-- data/biosecurity_ration_stocks.csv are synthetic benchmark assumptions.
+-- HiGHS only chooses a basis; exact rational certificates are rebuilt in Python and re-checked
+-- by the kernel. Units: USD per person-day; depot sheets in kg per 1,000 person-days.
+import RobustFormulation.BioOperational
+
+namespace RobustFormulation.Phase8_1Witnesses
+open RobustFormulation
+
+set_option maxHeartbeats 16000000
+
+/-- Depot stocks from the biosecurity CSV (canonical order: wheat flour, cornmeal, dried lentils,
+    fortified oil, refined sugar, micronutrient premix, microbial protein). -/
+def stocks7 : List BioCommodity := [
+  @@stocks@@]
+
+/-- Sphere Handbook 2018, Appendix 6 (p. 260): 2,100 kcal, 10% protein and 17% fat energy,
+    550 µg RAE vitamin A. -/
+def Lsphere : BioLimits := sphere2018BioLimits
+
+/-- Fiber energy in `[0, 2000]` kcal/kg, equal portions, no guardbands. -/
+def fibOp : BioOpSpec := unbufferedOpSpec 2000 0
+/-- Fiber fixed at `0` kcal/kg, equal portions, no guardbands: the Phase 8 rows. -/
+def zeroOp : BioOpSpec := unbufferedOpSpec 0 0
+/-- Fiber in `[0, 2000]`, portions `±2%`, no guardbands. -/
+def op2 : BioOpSpec := unbufferedOpSpec 2000 (1/50)
+/-- Fiber in `[0, 2000]`, portions `±5%`, no guardbands (the statutory profile of the sheet). -/
+def op5 : BioOpSpec := unbufferedOpSpec 2000 (1/20)
+/-- Fiber in `[0, 2000]`, portions `±10%`, no guardbands. -/
+def op10 : BioOpSpec := unbufferedOpSpec 2000 (1/10)
+
+theorem stocks7_length : stocks7.length = 7 := by decide +kernel
+
+/-! ## 1. Universal fiber energy `[0, 2000]` (`baselineCaps`, `δ_p = 0`) -/
+
+/-- Sphere 2018 slab optimum with fiber at `0` kcal/g: $@@sph0_float@@/person-day. -/
+def sph0Cert : PrimalDualCert := @@sph0@@
+/-- Universal fiber-energy slab optimum: $@@fib_float@@/person-day. -/
+def fibCert : PrimalDualCert := @@fib@@
+
+/-- With `zeroOp` the operational LP is the Phase 8 slab LP, entry by entry. -/
+theorem zeroOp_lp_eq_phase8 :
+    allLt 18 (fun i => decide ((buildBioOpSlabLP Lsphere baselineCaps zeroOp stocks7).b i =
+        (buildBioSlabLP Lsphere baselineCaps stocks7).b i) &&
+      allLt 7 (fun j => decide ((buildBioOpSlabLP Lsphere baselineCaps zeroOp stocks7).A i j =
+        (buildBioSlabLP Lsphere baselineCaps stocks7).A i j))) = true := by
+  decide +kernel
+theorem sph0_optimal : checkBioOpSlabOptimal Lsphere baselineCaps zeroOp stocks7 sph0Cert = true := by
+  decide +kernel
+theorem sph0_value : sph0Cert.primalObj = @@sph0_obj@@ := by decide +kernel
+theorem fib_optimal : checkBioOpSlabOptimal Lsphere baselineCaps fibOp stocks7 fibCert = true := by
+  decide +kernel
+theorem fib_value : fibCert.primalObj = @@fib_obj@@ := by decide +kernel
+/-- **Fiber-energy Price of Robustness** over fiber at `0` kcal/g: $@@fib_por_float@@
+    per person-day. -/
+theorem fib_por : fibCert.primalObj - sph0Cert.primalObj = @@fib_por@@ := by decide +kernel
+theorem fib_verified :
+    evaluateBioOp Lsphere baselineCaps fibOp (bioRationOf stocks7 (Vec.ofList fibCert.primal)) =
+      .verified := by
+  decide +kernel
+/-- The fiber-robust optimum meets every row for every fiber factor in `[0, 2000]` kcal/kg. -/
+theorem fib_compliant :
+    BioOpSlabCompliant Lsphere baselineCaps fibOp (bioRationOf stocks7 (Vec.ofList fibCert.primal)) :=
+  evaluateBioOp_verified_sound fib_verified
+
+/-! ## 2. Baseline `±2%` portion cliff (`baselineCaps`): Farkas-infeasible -/
+
+def baselineCliffRay : FarkasCert := ⟨@@cliff2_ray@@⟩
+
+theorem baseline_cliff_ray_checks :
+    checkFarkasIneq (buildBioOpSlabLP Lsphere baselineCaps op2 stocks7).m
+      (buildBioOpSlabLP Lsphere baselineCaps op2 stocks7).n
+      (buildBioOpSlabLP Lsphere baselineCaps op2 stocks7).A
+      (buildBioOpSlabLP Lsphere baselineCaps op2 stocks7).b baselineCliffRay = true := by
+  decide +kernel
+/-- Peacetime stocks without the resilient protein cannot clear even `±2%` portions under
+    550 µg vitamin A and fiber in `[0, 2000]`. -/
+theorem baseline_cliff_no_ration :
+    ∀ x : Vec, ¬ BioOpEndpoints Lsphere baselineCaps op2 (bioRationOf stocks7 x) :=
+  bioOpSlabLP_farkas_sound baseline_cliff_ray_checks
+theorem baseline_cliff_verdict :
+    evaluateBioOpWithFarkas Lsphere baselineCaps op2 stocks7 [0, 0, 0, 0, 0, 0, 0]
+      baselineCliffRay = .infeasible := by
+  decide +kernel
+theorem baseline_cliff_active_rows :
+    (List.range 18).filter (fun i => decide (baselineCliffRay.ray.getD i 0 ≠ 0)) =
+      @@cliff2_rows@@ := by
+  decide +kernel
+
+/-! ## 3–4. Resilient reserve (`resilientCaps`) at `±2%` and `±5%` -/
+
+/-- Resilient `±2%` slab optimum: $@@res2_float@@/person-day. -/
+def res2Cert : PrimalDualCert := @@res2@@
+/-- Resilient `±5%` slab optimum: $@@res5_float@@/person-day. -/
+def res5Cert : PrimalDualCert := @@res5@@
+
+theorem res2_optimal : checkBioOpSlabOptimal Lsphere resilientCaps op2 stocks7 res2Cert = true := by
+  decide +kernel
+theorem res2_value : res2Cert.primalObj = @@res2_obj@@ := by decide +kernel
+theorem res5_optimal : checkBioOpSlabOptimal Lsphere resilientCaps op5 stocks7 res5Cert = true := by
+  decide +kernel
+theorem res5_value : res5Cert.primalObj = @@res5_obj@@ := by decide +kernel
+theorem res5_verified :
+    evaluateBioOp Lsphere resilientCaps op5 (bioRationOf stocks7 (Vec.ofList res5Cert.primal)) =
+      .verified := by
+  decide +kernel
+
+/-! ## 5. Resilient `±5%` weighed depot (`resilientDepot`) -/
+
+/-- Resilient `±5%` scale optimum: $@@res5_scale_float@@/person-day. -/
+def res5ScaleCert : PrimalDualCert := @@res5_scale@@
+
+theorem res5_scale_optimal :
+    checkBioOpScaleOptimal Lsphere resilientCaps op5 stocks7 resilientDepot res5ScaleCert = true := by
+  decide +kernel
+theorem res5_scale_value : res5ScaleCert.primalObj = @@res5_scale_obj@@ := by decide +kernel
+/-- `x j ≥ τ j` on all seven bins and zero on the closed sugar chute. -/
+theorem res5_scale_deployable :
+    checkBioOpScaleDeployable Lsphere resilientCaps op5 stocks7 resilientDepot res5ScaleCert =
+      true := by
+  decide +kernel
+
+/-! ## 6. Rescue (`rescueCaps`, legume quarantine) at `±5%` -/
+
+/-- Rescue `±5%` slab optimum: $@@rescue5_float@@/person-day. -/
+def rescue5Cert : PrimalDualCert := @@rescue5@@
+
+theorem rescue5_optimal :
+    checkBioOpSlabOptimal Lsphere rescueCaps op5 stocks7 rescue5Cert = true := by
+  decide +kernel
+theorem rescue5_value : rescue5Cert.primalObj = @@rescue5_obj@@ := by decide +kernel
+
+/-! ## 7. Rescue `±10%` portion cliff: Farkas-infeasible -/
+
+def rescueCliffRay : FarkasCert := ⟨@@cliff10_ray@@⟩
+
+theorem rescue_cliff_ray_checks :
+    checkFarkasIneq (buildBioOpSlabLP Lsphere rescueCaps op10 stocks7).m
+      (buildBioOpSlabLP Lsphere rescueCaps op10 stocks7).n
+      (buildBioOpSlabLP Lsphere rescueCaps op10 stocks7).A
+      (buildBioOpSlabLP Lsphere rescueCaps op10 stocks7).b rescueCliffRay = true := by
+  decide +kernel
+theorem rescue_cliff_no_ration :
+    ∀ x : Vec, ¬ BioOpEndpoints Lsphere rescueCaps op10 (bioRationOf stocks7 x) :=
+  bioOpSlabLP_farkas_sound rescue_cliff_ray_checks
+theorem rescue_cliff_verdict :
+    evaluateBioOpWithFarkas Lsphere rescueCaps op10 stocks7 [0, 0, 0, 0, 0, 0, 0]
+      rescueCliffRay = .infeasible := by
+  decide +kernel
+theorem rescue_cliff_active_rows :
+    (List.range 18).filter (fun i => decide (rescueCliffRay.ray.getD i 0 ≠ 0)) =
+      @@cliff10_rows@@ := by
+  decide +kernel
+
+/-! ## 8. Full guardbanded resilient scale (`defaultBioOpSpec`, `resilientDepot`) -/
+
+/-- Guardbanded weighed optimum: $@@guard_float@@/person-day. -/
+def opScaleCert : PrimalDualCert := @@guard@@
+
+theorem op_scale_optimal :
+    checkBioOpScaleOptimal Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot
+      opScaleCert = true := by
+  decide +kernel
+theorem op_scale_value : opScaleCert.primalObj = @@guard_obj@@ := by decide +kernel
+/-- Deployable: `x j ≥ τ j` on all seven bins, so `checkBioOpScaleDeployable_implies_depot` turns
+    the guardbanded optimum into a passing depot sheet. -/
+theorem op_scale_deployable :
+    checkBioOpScaleDeployable Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot
+      opScaleCert = true := by
+  decide +kernel
+
+/-! ## 9. Guardbanded 0.1 kg-grid 1,000-person-day depot sheet -/
+
+/-- Designated guardbanded depot sheet (kg, @@sheet_total@@ kg in all): $@@sheet_float@@
+    per person-day. -/
+def opGuardDepotSheet : List Rat := @@sheet@@
+
+theorem op_depot_generic_verified :
+    evaluateBioOpDepotBatch Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot
+      opGuardDepotSheet = .verified := by
+  decide +kernel
+theorem op_depot_designated_verified :
+    evaluateDesignatedOpDepotBatch Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot
+      opGuardDepotSheet = .verified := by
+  decide +kernel
+theorem op_depot_cost :
+    vsum 7 (fun j => bRowOfFrom (fun _ s => s.costPerKg) 0 stocks7 j *
+      Vec.ofList opGuardDepotSheet j) / 1000 = @@sheet_cost@@ := by
+  decide +kernel
+theorem op_depot_total : vsum 7 (Vec.ofList opGuardDepotSheet) = @@sheet_total@@ := by
+  decide +kernel
+/-- Worst-corner slacks of the guardbanded sheet against the **unbuffered** statutory profile
+    (`op5`: Sphere 2018, fiber in `[0, 2000]`, `±5%` portions) on rows
+    `@@slack_rows@@` (energy, protein share, fat share, lysine, vitamin A, DON, cornmeal cap,
+    lentil cap). -/
+theorem op_depot_unbuffered_slacks :
+    (@@slack_rows@@ : List Nat).map
+      (bioOpDepotSlack Lsphere resilientCaps op5 stocks7 resilientDepot opGuardDepotSheet) =
+      @@slacks@@ := by
+  decide +kernel
+
+/-- **Guardbanded depot soundness.** Every weighing within ±1 kg (cereals, lentils), ±0.2 kg
+    (oil, microbial protein) and ±0.02 kg (premix) of the sheet, with the sugar chute closed,
+    meets the guardbanded Sphere 2018 profile for every residual-closed COA lot, every
+    admissible trace concentration, every fiber energy factor in `[0, 2000]` kcal/kg and every
+    recipient portion `α / 1000` with `α ∈ [0.95, 1.05]`. Portions assume homogeneous mixing. -/
+theorem op_guard_depot_sound :
+    ∀ m : Vec, (∀ j < stocks7.length,
+        Vec.ofList opGuardDepotSheet j - resilientDepot.batchPersons * Vec.ofList resilientDepot.taus j ≤
+          m j ∧
+        m j ≤ Vec.ofList opGuardDepotSheet j +
+          resilientDepot.batchPersons * Vec.ofList resilientDepot.taus j) →
+      BioOpSlabCompliant Lsphere resilientCaps defaultBioOpSpec
+        (bioRationOf stocks7 (fun j => m j / resilientDepot.batchPersons)) :=
+  checkBioOpDepotBatch_sound (evaluateBioOpDepotBatch_verified_sound op_depot_generic_verified)
+
+/-! ## Frozen guardbanded depot sheet (Tier 3): `Lsphere`, `resilientCaps`, `defaultBioOpSpec`,
+`stocks7`, `resilientDepot` -/
+
+/-- Tier 3: certifies **any** valid 0.1 kg-grid sheet over the frozen `stocks7`; it is not
+    equality to the single vector `opGuardDepotSheet`. -/
+def checkFrozenOpDepotSheet (masses : List Rat) : Bool :=
+  decide (masses.length = 7) &&
+    checkDesignatedOpDepotBatch Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot masses
+
+def evaluateFrozenOpDepotSheet (masses : List Rat) : Verdict :=
+  evaluateDesignatedOpDepotBatch Lsphere resilientCaps defaultBioOpSpec stocks7 resilientDepot masses
+
+theorem frozen_op_depot_verified : evaluateFrozenOpDepotSheet opGuardDepotSheet = .verified := by
+  decide +kernel
+
+theorem checkFrozenOpDepotSheet_sound {masses : List Rat}
+    (h : checkFrozenOpDepotSheet masses = true) :
+    masses.length = 7 ∧ checkBioOnGrid 10 masses = true ∧
+    ∀ m : Vec, (∀ j < stocks7.length,
+        Vec.ofList masses j - resilientDepot.batchPersons * Vec.ofList resilientDepot.taus j ≤ m j ∧
+        m j ≤ Vec.ofList masses j + resilientDepot.batchPersons * Vec.ofList resilientDepot.taus j) →
+      BioOpSlabCompliant Lsphere resilientCaps defaultBioOpSpec
+        (bioRationOf stocks7 (fun j => m j / resilientDepot.batchPersons)) := by
+  simp only [checkFrozenOpDepotSheet, Bool.and_eq_true, decide_eq_true_eq] at h
+  have s := checkDesignatedOpDepotBatch_sound h.2
+  exact ⟨h.1, s.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2⟩
+
+theorem evaluateFrozenOpDepotSheet_verified_sound {masses : List Rat}
+    (h : evaluateFrozenOpDepotSheet masses = .verified) : checkFrozenOpDepotSheet masses = true := by
+  have hc := evaluateDesignatedOpDepotBatch_verified_sound h
+  simp only [checkFrozenOpDepotSheet, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨checkDesignatedOpDepotBatch_length hc, hc⟩
+
+/-- The Phase 8 Sphere 2018 sheet fails the unbuffered `±5%` + fiber `[0, 2000]` profile on
+    its own depot (`baselineCaps`, `defaultBioDepot`): rows `@@sph_sheet_failed@@`. -/
+theorem phase8_sphere_sheet_failed_rows :
+    (List.range 18).filter (fun i => decide (bioOpDepotSlack Lsphere baselineCaps op5 stocks7
+      defaultBioDepot [51, 349, 1377/10, 237/5, 0, 19/10, 0] i < 0)) = @@sph_sheet_failed@@ := by
+  decide +kernel
+
+end RobustFormulation.Phase8_1Witnesses
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate ingredient COA intervals, solve the robust sausage LP, emit Lean witnesses."
@@ -5113,6 +5742,9 @@ def main() -> int:
                              "data/biosecurity_ration_stocks.csv (Phase8Witnesses.lean).")
     parser.add_argument("--csv-bio", type=Path, default=BIO_CSV,
                         help="Path to the Phase 8 biosecurity depot stock CSV.")
+    parser.add_argument("--emit-phase8-1", type=Path, default=None, metavar="PATH",
+                        help="Also emit the Phase 8.1 operational guardband witness module from "
+                             "data/biosecurity_ration_stocks.csv (Phase8_1Witnesses.lean).")
     args = parser.parse_args()
 
     rows = validate_csv(args.csv)
@@ -5163,6 +5795,14 @@ def main() -> int:
                     "shock_cost", "mass_obj", "scale_obj", "sheet_cost", "worst_don"):
             print(f"Phase 8 {key} {p8[key]} = {float(p8[key]):.6f}")
         print(f"Wrote {args.emit_phase8}")
+    if args.emit_phase8_1 is not None:
+        p81 = run_pipeline_phase8_1(args.csv_bio, args.emit_phase8_1)
+        for key in ("fib_obj", "fib_por", "res2_obj", "res5_obj", "res5_scale_obj", "rescue5_obj",
+                    "guard_obj", "sheet_cost"):
+            print(f"Phase 8.1 {key} {p81[key]} = {float(p81[key]):.6f}")
+        print(f"Phase 8.1 cliffs: baseline +/-2% rows {p81['cliff2_rows']}, "
+              f"rescue +/-10% rows {p81['cliff10_rows']}")
+        print(f"Wrote {args.emit_phase8_1}")
     return 0
 
 
