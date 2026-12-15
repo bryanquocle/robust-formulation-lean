@@ -1,0 +1,27 @@
+{
+  "title": "robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4",
+  "upload_type": "software",
+  "version": "0.8.1",
+  "publication_date": "2026-12-15",
+  "license": "Apache-2.0",
+  "access_right": "open",
+  "creators": [
+    {
+      "name": "Le, Bryan Quoc",
+      "affiliation": "Mendocino Food Consulting LLC"
+    }
+  ],
+  "description": "Core Lean 4 (v4.36.0, zero Mathlib) formal verification library and exact rational LP/Farkas certificate emitter for robust food formulation across USDA meat (9 CFR 319.180), FDA dairy standardization (21 CFR 131.110), FDA CPG nutrition labeling (21 CFR 101.9/101.12/101.54), and Sphere 2018 humanitarian biosecurity rations with operational guardbands, universal fiber-energy bounds ([0, 2000] kcal/kg), and individual portion heterogeneity. Powered by an untouched 291-line signed-Lagrangian kernel (SlabCore.lean), v0.8.1 encompasses 1,059 audited theorems (standard axioms only), 58 exact epsilon=0 benchmarks, 172 Python tests, and 7 byte-identical witness modules over synthetic COA benchmark datasets under explicit trusted-computing-base boundaries.",
+  "keywords": [
+    "Lean 4",
+    "formal verification",
+    "robust optimization",
+    "food science",
+    "food process engineering",
+    "linear programming",
+    "certificate checking",
+    "USDA FSIS",
+    "FDA",
+    "agricultural biosecurity"
+  ]
+}

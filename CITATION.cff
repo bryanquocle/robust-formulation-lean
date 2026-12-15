@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use this software, formal proofs, or benchmark suite, please cite it using the metadata below."
+title: "robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4"
+version: "0.8.1"
+date-released: "2026-12-15"
+license: "Apache-2.0"
+repository-code: "https://github.com/bryanquocle/robust-formulation-lean"
+authors:
+  - family-names: "Le"
+    given-names: "Bryan Quoc"
+    affiliation: "Mendocino Food Consulting LLC"
+keywords:
+  - "Lean 4"
+  - "formal verification"
+  - "robust optimization"
+  - "food science"
+  - "food process engineering"
+  - "linear programming"
+  - "certificate checking"
+  - "USDA FSIS"
+  - "FDA"
+  - "agricultural biosecurity"
+abstract: >-
+  A core Lean 4 (v4.36.0, zero Mathlib) verification library and exact rational
+  HiGHS-to-Lean certificate emitter for robust food formulation under supplier
+  Certificate of Analysis (COA) uncertainty, depot weighing tolerances,
+  universal dietary fiber energy bounds, and portion-size heterogeneity. Built
+  on a single 291-line category-independent signed-Lagrangian engine (SlabCore.lean),
+  the suite proves 1,059 audited theorems (standard axioms only) and certifies 58
+  exact benchmarks across four domains: USDA FSIS cooked sausage (9 CFR 319.180),
+  FDA Grade A dairy standardization (21 CFR 131.110), FDA CPG nutrition labeling
+  and rounding tolerances (21 CFR 101.9/101.12/101.54), and Sphere 2018
+  humanitarian biosecurity rations with mycotoxin defense.
