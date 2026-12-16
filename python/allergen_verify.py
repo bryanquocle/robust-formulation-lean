@@ -666,9 +666,12 @@ def unresolved_possible_exposure(runs, st, r) -> tuple:
 
 
 def check_label_consistent(runs, r) -> bool:
+    """Lean ``checkLabelConsistent``, including WR-09 (Bryan Decision 1): "Contains" and "may
+    contain" are disjoint, and "Contains" names only effective direct allergens."""
     eff = effective_direct(runs, r)
     return (disjoint(r.sku.free_from, r.label + r.pal) and disjoint(r.pal, eff)
-            and subset(unresolved_supplier_cc(runs, r), r.pal))
+            and subset(unresolved_supplier_cc(runs, r), r.pal)
+            and disjoint(r.label, r.pal) and subset(r.label, eff))
 
 
 def check_cross_contact_safe(runs, st, r) -> bool:
@@ -945,18 +948,28 @@ def min_chain_cover(skus) -> tuple:
 
 
 def greedy_wash_schedule(order, line="Line_A") -> tuple:
-    """Runs in the given SKU order; before a run, a passing wet wash clears exactly the residue
-    that the run does not contain (and nothing when the residue already fits)."""
+    """Runs in the given SKU order, no rework (WR-08). Tracks confirmed residue and possible
+    (supplier) cross-contact carried on the equipment. Before a run, a passing wet wash clears
+    the residue the run does not contain and the possible cross-contact that collides with the
+    run's free-from claims; no wash when neither is needed. Each run is labeled "Contains"
+    exactly its direct allergens and "may contain" exactly its unresolved possible exposure
+    (supplier plus carried possible cross-contact, minus direct), as Lean ``palWitness``.
+    Below-LOD history left by washes is checked downstream by the schedule evaluators."""
     order = _skus(order)
-    runs, residue = [], ()
+    runs, residue, poss = [], (), ()
     for pos, s in enumerate(order):
         cleaning = NONE
-        if not subset(residue, s.direct):
-            cleared = tuple(dict.fromkeys(a for a in residue if a not in s.direct))
+        bad_res = tuple(dict.fromkeys(a for a in residue if a not in s.direct))
+        bad_poss = tuple(dict.fromkeys(a for a in poss if a in s.free_from))
+        if bad_res or bad_poss:
+            cleared = tuple(dict.fromkeys(bad_res + bad_poss))
             cleaning = wet_wash(cleared, True)
             residue = tuple(a for a in residue if a not in cleared)
-        runs.append(make_run(pos, line, pos, s, cleaning))
+            poss = tuple(a for a in poss if a not in cleared)
+        pal = tuple(dict.fromkeys(a for a in s.supplier_cc + poss if a not in s.direct))
+        runs.append(make_run(pos, line, pos, s, cleaning, label=s.direct, pal=pal))
         residue = residue + s.direct
+        poss = tuple(dict.fromkeys(poss + s.supplier_cc))
     return tuple(runs)
 
 
@@ -965,7 +978,11 @@ def optimal_single_line_schedule(skus, line="Line_A"):
     greedy changeover washes. Stops as soon as the Dilworth lower bound (largest antichain
     minus one) is met, so a returned schedule with that many washes is optimal. A minimum chain
     cover alone is not enough: free-from claims are checked against below-LOD history, so some
-    chain orders are unsafe."""
+    chain orders are unsafe.
+
+    Returns ``None`` when no greedy single-line, no-rework wash schedule passes: a search
+    failure, not a proof of infeasibility (only Lean ``evaluateScheduleWithAntichain`` and the
+    impossibility theorems prove that). Washes are counted, so ties keep the first order."""
     skus = _skus(skus)
     if len(skus) > 8:
         raise ValueError("optimal_single_line_schedule: too many SKUs for exhaustive search")
@@ -1446,8 +1463,9 @@ theorem B7_dedicated_strict :
 theorem B7_dedicated_sound : StrictDedicatedSafe b7Dedicated :=
   checkStrictDedicatedSafe_sound B7_dedicated_strict.1
 
-/-- Milk bar, passing milk wet wash, then SKU0: safe under 21 CFR § 117.135, but milk is in the
-    below-LOD history, so the run is not strictly dedicated-free. -/
+/-- Milk bar, passing milk wet wash, then SKU0: passes the modeled schedule checks under the
+    stated wash assumptions, but milk is in the below-LOD history, so the run is not strictly
+    dedicated-free. -/
 def b7Milk : List ProductionRun := @@runs_b7milk@@
 
 theorem B7_washed_not_dedicated :

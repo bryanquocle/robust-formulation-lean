@@ -578,16 +578,26 @@ def unresolvedPossibleExposure (runs : List ProductionRun) (st : LineState)
         already a direct ingredient) is disclosed by "may contain";
     (c) independent hazard assessment and 21 CFR § 117.135 preventive controls, which are not
         modeled: a "may contain" statement alone is not proof of adequate physical risk
-        control. -/
+        control.
+    WR-09 (Bryan Decision 1): no allergen is named by both the "Contains" statement and the
+    "may contain" statement (a simultaneous "Contains milk" and "May contain milk" is
+    contradictory, FDA Edition 5 D.14 under 21 U.S.C. § 343(a)), and the "Contains" statement
+    names only effective direct allergens (no unmodeled extra direct declarations). Together
+    with rule (ii) of `RunCompliant` this makes `declaredLabel` and `effectiveDirect` equal as
+    sets on every compliant run. -/
 def LabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Prop :=
   DisjointSet r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) ∧
   DisjointSet r.palDeclared (effectiveDirect runs r) ∧
-  SubSet (unresolvedSupplierCC runs r) r.palDeclared
+  SubSet (unresolvedSupplierCC runs r) r.palDeclared ∧
+  DisjointSet r.declaredLabel r.palDeclared ∧
+  SubSet r.declaredLabel (effectiveDirect runs r)
 
 def checkLabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Bool :=
   checkDisjoint r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) &&
   checkDisjoint r.palDeclared (effectiveDirect runs r) &&
-  checkSubSet (unresolvedSupplierCC runs r) r.palDeclared
+  checkSubSet (unresolvedSupplierCC runs r) r.palDeclared &&
+  checkDisjoint r.declaredLabel r.palDeclared &&
+  checkSubSet r.declaredLabel (effectiveDirect runs r)
 
 theorem checkLabelConsistent_iff (runs : List ProductionRun) (r : ProductionRun) :
     checkLabelConsistent runs r = true ↔ LabelConsistent runs r := by
@@ -683,7 +693,7 @@ theorem runCompliant_pal_witness (runs : List ProductionRun) (st : LineState)
   rw [hd, hs, hu]
   unfold palWitness
   unfold unresolvedPossibleExposure
-  refine ⟨hu0, hx, fun _ h => h, hres, hdis, fun _ h => h, ?_, ?_, ?_⟩
+  refine ⟨hu0, hx, fun _ h => h, hres, hdis, fun _ h => h, ?_, ?_, ?_, ?_, ?_⟩
   · intro a hf hm
     rcases List.mem_append.1 hm with h1 | h1
     · exact hdis a hf (by simp [h1])
@@ -696,6 +706,28 @@ theorem runCompliant_pal_witness (runs : List ProductionRun) (st : LineState)
   · intro a ha
     rw [mem_setDiff_iff] at ha ⊢
     exact ⟨List.mem_append_left _ ha.1, ha.2⟩
+  · intro a he hp
+    exact (mem_setDiff_iff.1 hp).2 he
+  · exact fun _ h => h
+
+/-- WR-09: on a compliant run, "Contains" and "may contain" never name the same allergen. -/
+theorem runCompliant_label_pal_disjoint {runs : List ProductionRun} {st : LineState}
+    {r : ProductionRun} (h : RunCompliant runs st r) :
+    DisjointSet r.declaredLabel r.palDeclared :=
+  h.2.2.2.2.2.2.2.2.2.1
+
+/-- WR-09: on a compliant run, the "Contains" statement lists exactly the effective direct
+    allergens (as sets). -/
+theorem runCompliant_label_exact {runs : List ProductionRun} {st : LineState}
+    {r : ProductionRun} (h : RunCompliant runs st r) :
+    SubSet r.declaredLabel (effectiveDirect runs r) ∧
+      SubSet (effectiveDirect runs r) r.declaredLabel :=
+  ⟨h.2.2.2.2.2.2.2.2.2.2, h.2.2.1⟩
+
+theorem checkRunCompliant_label_pal_disjoint {runs : List ProductionRun} {st : LineState}
+    {r : ProductionRun} (h : checkRunCompliant runs st r = true) :
+    checkDisjoint r.declaredLabel r.palDeclared = true :=
+  (checkDisjoint_iff _ _).2 (runCompliant_label_pal_disjoint ((checkRunCompliant_iff _ _ _).1 h))
 
 /-- Labeling is always satisfiable for a cross-contact-safe run. -/
 theorem runCompliant_satisfiable (runs : List ProductionRun) (st : LineState)

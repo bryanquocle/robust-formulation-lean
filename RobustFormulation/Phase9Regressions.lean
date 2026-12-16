@@ -488,4 +488,54 @@ theorem wr01_benchmarks_acyclic :
     checkCombinedAcyclic b4Runs = true ∧ checkCombinedAcyclic b7Milk = true := by
   decide +kernel
 
+/-! ## WR-09: "Contains" and "may contain" are disjoint, and "Contains" names only effective
+direct allergens (Bryan Decision 1) -/
+
+/-- SKU0 on `Line_B` stating both "Contains milk" and "May contain milk". -/
+def wr09Overlap : ProductionRun := ⟨0, "Line_B", 0, sku0, [.milk], [.milk], .dedicatedLine, [], 0⟩
+
+/-- SKU0 on `Line_B` with an unmodeled extra "Contains milk" and no "may contain". -/
+def wr09Ghost : ProductionRun := ⟨0, "Line_B", 0, sku0, [.milk], [], .dedicatedLine, [], 0⟩
+
+/-- The same run labeled exactly by its (empty) direct allergens. -/
+def wr09Exact : ProductionRun := ⟨0, "Line_B", 0, sku0, [], [], .dedicatedLine, [], 0⟩
+
+theorem wr09_overlap_indeterminate :
+    checkLabelConsistent [wr09Overlap] wr09Overlap = false ∧
+    evaluateSchedule [wr09Overlap] = .indeterminate ∧
+    evaluateDesignatedPlantSchedule [wr09Overlap] = .indeterminate ∧
+    evaluateFrozenAllergenSchedule [wr09Overlap] = .indeterminate := by
+  decide +kernel
+
+theorem wr09_ghost_indeterminate :
+    checkLabelConsistent [wr09Ghost] wr09Ghost = false ∧
+    evaluateSchedule [wr09Ghost] = .indeterminate ∧
+    evaluateDesignatedPlantSchedule [wr09Ghost] = .indeterminate ∧
+    evaluateFrozenAllergenSchedule [wr09Ghost] = .indeterminate := by
+  decide +kernel
+
+/-- Cross-contact safety is unchanged by either label: WR-09 is purely a labeling rule. -/
+theorem wr09_cross_contact_independent :
+    checkCrossContactSafe [wr09Overlap] emptyLineState wr09Overlap =
+      checkCrossContactSafe [wr09Exact] emptyLineState wr09Exact ∧
+    checkCrossContactSafe [wr09Ghost] emptyLineState wr09Ghost =
+      checkCrossContactSafe [wr09Exact] emptyLineState wr09Exact := by
+  decide +kernel
+
+theorem wr09_exact_verified :
+    checkLabelConsistent [wr09Exact] wr09Exact = true ∧
+    evaluateFrozenAllergenSchedule [wr09Exact] = .verified := by
+  decide +kernel
+
+/-! ## WR-08: a supplier advisory needs a "may contain" statement, not a wash -/
+
+def wr08Oats : AllergenSKU := ⟨"cc", "oats", .declared [] [.sesame], [], []⟩
+
+theorem wr08_oats_pal_verified :
+    evaluateSchedule [⟨0, "Line_A", 0, wr08Oats, [], [], .none, [], 0⟩] = .indeterminate ∧
+    evaluateDesignatedPlantSchedule [⟨0, "Line_A", 0, wr08Oats, [], [.sesame], .none, [], 0⟩] =
+      .verified ∧
+    changeoverWashCount [⟨0, "Line_A", 0, wr08Oats, [], [.sesame], .none, [], 0⟩] = 0 := by
+  decide +kernel
+
 end RobustFormulation.Phase9Gate3

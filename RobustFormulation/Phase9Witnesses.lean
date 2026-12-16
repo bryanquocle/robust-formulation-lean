@@ -351,8 +351,9 @@ theorem B7_dedicated_strict :
 theorem B7_dedicated_sound : StrictDedicatedSafe b7Dedicated :=
   checkStrictDedicatedSafe_sound B7_dedicated_strict.1
 
-/-- Milk bar, passing milk wet wash, then SKU0: safe under 21 CFR § 117.135, but milk is in the
-    below-LOD history, so the run is not strictly dedicated-free. -/
+/-- Milk bar, passing milk wet wash, then SKU0: passes the modeled schedule checks under the
+    stated wash assumptions, but milk is in the below-LOD history, so the run is not strictly
+    dedicated-free. -/
 def b7Milk : List ProductionRun := [
   ⟨0, "Line_A", 0, sku1, (skuDirect sku1), [], .none, [], 0⟩,
   ⟨1, "Line_A", 1, sku0, (skuDirect sku0), [], (.validatedWetWash [.milk] true), [], 0⟩]

@@ -739,6 +739,120 @@ class WR06WR07Phase9CustomEmit(unittest.TestCase):
             self.assertEqual(code, 0, out[-3000:])
 
 
+class WR08GreedyPal(unittest.TestCase):
+    """WR-08: the greedy planner labels unresolved possible exposure with "may contain"."""
+
+    def oats(self, **kw):
+        base = dict(sku_id="cc", name="oats", direct=(), supplier_cc=("sesame",), non_major=(),
+                    free_from=(), unknown=False)
+        base.update(kw)
+        return av.SKU(**base)
+
+    def test_single_oats_zero_wash_verified(self):
+        z = self.oats()
+        best = av.optimal_single_line_schedule([z])
+        self.assertIsNotNone(best)
+        self.assertEqual(best[0].pal, ("sesame",))
+        self.assertEqual(best[0].label, ())
+        self.assertEqual(av.changeover_wash_count(best), 0)
+        self.assertEqual(av.evaluate_designated_plant_schedule(best), "verified")
+        for mk in (tuple, iter, lambda xs: (x for x in xs)):
+            self.assertEqual(av.optimal_single_line_schedule(mk([z])), best)
+
+    def test_carried_possible_exposure_is_labeled(self):
+        z, plain = self.oats(), self.oats(sku_id="p", name="plain", supplier_cc=())
+        runs = av.greedy_wash_schedule([z, plain])
+        self.assertEqual([r.pal for r in runs], [("sesame",), ("sesame",)])
+        self.assertEqual(av.changeover_wash_count(runs), 0)
+        self.assertEqual(av.evaluate_designated_plant_schedule(runs), "verified")
+
+    def test_downstream_sesame_free_claim_fails_safely(self):
+        z = self.oats()
+        free = self.oats(sku_id="f", name="free", supplier_cc=(), free_from=("sesame",))
+        runs = av.greedy_wash_schedule([z, free])
+        self.assertTrue(av.is_effective_wash(runs[1].cleaning))
+        self.assertNotEqual(av.evaluate_designated_plant_schedule(runs), "verified")
+        best = av.optimal_single_line_schedule([z, free])
+        self.assertIsNotNone(best)
+        self.assertEqual([r.sku.sku_id for r in best], ["f", "cc"])
+        self.assertEqual(av.evaluate_designated_plant_schedule(best), "verified")
+
+    def test_impossible_claim_returns_none(self):
+        bad = self.oats(sku_id="m", name="milk", direct=("milk",), supplier_cc=(),
+                        free_from=("milk",))
+        self.assertIsNone(av.optimal_single_line_schedule([bad]))
+        self.assertIn("not a proof of infeasibility", av.optimal_single_line_schedule.__doc__)
+
+    def test_frozen_benchmarks_unchanged(self):
+        sk = av.FROZEN_ALLERGEN_SKUS
+        for order in itertools.permutations(sk[:4]):
+            for r in av.greedy_wash_schedule(order):
+                self.assertEqual(r.pal, ())
+                self.assertEqual(r.label, r.sku.direct)
+
+
+class WR09LabelPolicy(unittest.TestCase):
+    """WR-09 (Bryan Decision 1): "Contains" and "may contain" are disjoint, and "Contains"
+    names only effective direct allergens."""
+
+    def setUp(self):
+        self.sku0 = av.FROZEN_ALLERGEN_SKUS[0]
+        self.assertEqual(self.sku0.direct, ())
+
+    def run_(self, label, pal):
+        return av.make_run(0, "Line_B", 0, self.sku0, av.DEDICATED, label=label, pal=pal)
+
+    def test_overlap_indeterminate(self):
+        r = self.run_(("milk",), ("milk",))
+        self.assertFalse(av.check_label_consistent([r], r))
+        for ev in (av.evaluate_schedule, av.evaluate_designated_plant_schedule,
+                   av.evaluate_frozen_allergen_schedule):
+            self.assertEqual(ev([r]), "indeterminate")
+
+    def test_ghost_label_indeterminate(self):
+        r = self.run_(("milk",), ())
+        self.assertFalse(av.check_label_consistent([r], r))
+        for ev in (av.evaluate_schedule, av.evaluate_designated_plant_schedule,
+                   av.evaluate_frozen_allergen_schedule):
+            self.assertEqual(ev([r]), "indeterminate")
+
+    def test_exact_label_verified_and_cc_independent(self):
+        ok = self.run_((), ())
+        self.assertTrue(av.check_label_consistent([ok], ok))
+        self.assertEqual(av.evaluate_frozen_allergen_schedule([ok]), "verified")
+        st = av.EMPTY_STATE
+        for r in (self.run_(("milk",), ("milk",)), self.run_(("milk",), ())):
+            self.assertEqual(av.check_cross_contact_safe([r], st, r),
+                             av.check_cross_contact_safe([ok], st, ok))
+
+    def test_benchmarks_label_equals_direct(self):
+        swept = 0
+        for name, runs in av.benchmarks(av.FROZEN_ALLERGEN_SKUS).items():
+            if not (all(isinstance(r, av.Run) for r in runs) and av.check_rework_graph_valid(runs)):
+                continue
+            if av.evaluate_schedule(runs) == "verified":
+                swept += 1
+                for r in runs:
+                    self.assertEqual(set(r.label), set(av.effective_direct(runs, r)), name)
+                    self.assertFalse(set(r.label) & set(r.pal), name)
+        self.assertGreater(swept, 3)
+
+
+class WR12Wording(unittest.TestCase):
+    def test_no_facility_safety_overclaim(self):
+        root = Path(__file__).resolve().parent.parent
+        files = list((root / "RobustFormulation").rglob("*.lean")) + list(
+            (root / "python").glob("*.py"))
+        files.append(root / "RobustFormulation.lean")
+        needle = "safe under " + "21 CFR"
+        hits = [str(f) for f in files if needle in f.read_text(encoding="utf8")]
+        self.assertEqual(hits, [])
+        self.assertIn("passes the modeled schedule checks under the\n    stated wash assumptions",
+                      av.LEAN_TEMPLATE_P9)
+        witness = (root / "RobustFormulation" / "Phase9Witnesses.lean").read_text(encoding="utf8")
+        self.assertIn("passes the modeled schedule checks under the", witness)
+
+
 class WR01CombinedCausal(unittest.TestCase):
     """WR-01: same-line order and cross-line rework must admit one happens-before order."""
 
