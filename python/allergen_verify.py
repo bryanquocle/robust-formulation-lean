@@ -1,0 +1,1152 @@
+"""Phase 9 (SPEC.md §13, Option 9B): AllergenGraph pipeline, pure standard library.
+
+* ``validate_allergen_csv`` / ``load_allergen_skus``: strict parsing of ``data/allergen_skus.csv``.
+* An exact mirror of the Lean checker in ``RobustFormulation/AllergenGraph.lean`` (rework
+  closure with fuel, line simulation, verdicts, antichain check, wash count, 9-bit checker,
+  strict dedicated-line check, designated wrappers).
+* A Dilworth solver (maximum antichain plus minimum chain cover by bipartite matching) that
+  certifies the optimal wash counts used by the benchmarks.
+* ``--emit-phase9 PATH``: writes ``RobustFormulation/Phase9Witnesses.lean`` after every benchmark
+  verdict has been re-checked in Python (fail-closed before the output file is opened).
+
+No SciPy, NumPy or ``solve_and_emit`` import: this module is independent of Phases 1-8.1.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import itertools
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+
+ROOT = Path(__file__).resolve().parent.parent
+CANON_CSV = ROOT / "data" / "allergen_skus.csv"
+WITNESS_PATH = ROOT / "RobustFormulation" / "Phase9Witnesses.lean"
+
+CSV_HEADERS = ("sku_id", "sku_name", "direct_allergens", "supplier_cc",
+               "non_major_ingredients", "free_from_claims", "notes")
+
+# ---------------------------------------------------------------------------------------------
+# Taxonomy (21 U.S.C. 343(w); FASTER Act 2021; FDA Final Guidance Edition 5, Jan 2025)
+# ---------------------------------------------------------------------------------------------
+
+CATEGORIES = ("milk", "egg", "fish", "crustacean_shellfish", "tree_nut", "peanut", "wheat",
+              "soybean", "sesame")
+TREE_NUTS = ("almond", "black_walnut", "brazil_nut", "california_walnut", "cashew", "hazelnut",
+             "heartnut", "macadamia", "pecan", "pine_nut", "pistachio", "walnut")
+FISH = ("salmon", "cod", "pollock", "tuna", "tilapia")
+SHELLFISH = ("shrimp", "crab", "lobster", "crawfish")
+SPECIES = MappingProxyType({"fish": FISH, "crustacean_shellfish": SHELLFISH,
+                            "tree_nut": TREE_NUTS})
+LEAN_CATEGORY = MappingProxyType({
+    "milk": "milk", "egg": "egg", "fish": "fish", "crustacean_shellfish": "crustaceanShellfish",
+    "tree_nut": "treeNut", "peanut": "peanut", "wheat": "wheat", "soybean": "soybean",
+    "sesame": "sesame"})
+# Not major allergens under FDA Edition 5 (declared by common or usual name, 21 CFR 101.4).
+NON_MAJOR_EXCLUDED = ("coconut",)
+
+
+def _camel(token: str) -> str:
+    head, *rest = token.split("_")
+    return head + "".join(p.capitalize() for p in rest)
+
+
+def category_of(allergen: str) -> str:
+    return allergen.split(":", 1)[0]
+
+
+def category_members(cat: str) -> tuple:
+    """Mirror of Lean ``categoryMembers``."""
+    if cat in SPECIES:
+        return tuple(f"{cat}:{s}" for s in SPECIES[cat])
+    return (cat,)
+
+
+def parse_allergen(token: str, *, allow_category: bool) -> tuple:
+    """One CSV allergen token -> tuple of canonical specific sources.
+
+    ``fish:cod`` / ``tree_nut:almond`` / ``milk`` are specific sources. A bare species-bearing
+    category (``tree_nut``) is a category claim and is allowed only where ``allow_category``
+    (free-from claims), where it expands to every recognized species."""
+    if not isinstance(token, str) or token != token.strip() or not token:
+        raise ValueError(f"bad allergen token {token!r}")
+    if ":" in token:
+        cat, sp = token.split(":", 1)
+        if cat == "tree_nut" and sp in NON_MAJOR_EXCLUDED:
+            raise ValueError("tree_nut:coconut is not a major food allergen under FDA Edition 5 "
+                             "(Jan 2025); declare coconut by common name in non_major_ingredients")
+        if cat not in SPECIES or sp not in SPECIES[cat]:
+            raise ValueError(f"unknown allergen source {token!r}")
+        return (token,)
+    if token in NON_MAJOR_EXCLUDED:
+        raise ValueError(f"{token!r} is not a major food allergen (FDA Edition 5)")
+    if token not in CATEGORIES:
+        raise ValueError(f"unknown allergen category {token!r}")
+    if token in SPECIES:
+        if not allow_category:
+            raise ValueError(f"{token!r} needs a specific source (e.g. {token}:{SPECIES[token][0]})")
+        return category_members(token)
+    return (token,)
+
+
+def lean_allergen(a: str) -> str:
+    if ":" in a:
+        cat, sp = a.split(":", 1)
+        return f".{LEAN_CATEGORY[cat]} .{_camel(sp)}"
+    return f".{LEAN_CATEGORY[a]}"
+
+
+def lean_allergen_list(xs) -> str:
+    return "[" + ", ".join(f"({lean_allergen(a)})" if " " in lean_allergen(a) else lean_allergen(a)
+                           for a in xs) + "]"
+
+
+# ---------------------------------------------------------------------------------------------
+# Input hardening helpers
+# ---------------------------------------------------------------------------------------------
+
+def _ag_int(v, label="value") -> int:
+    """Non-bool, non-negative ``int`` only."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"{label}: expected int, got {type(v).__name__}")
+    if v < 0:
+        raise ValueError(f"{label}: negative")
+    return v
+
+
+def _ag_seq(v, label="sequence") -> tuple:
+    """Materialize a finite iterable once into a tuple; reject str, bytes, None, mappings and
+    non-iterables (a string would silently iterate characters)."""
+    if v is None or isinstance(v, (str, bytes, bytearray, dict, MappingProxyType)):
+        raise ValueError(f"{label}: expected a sequence, got {type(v).__name__}")
+    try:
+        return tuple(v)
+    except TypeError:
+        raise ValueError(f"{label}: not iterable ({type(v).__name__})") from None
+
+
+def _ag_allergens(v, label="allergens") -> tuple:
+    xs = _ag_seq(v, label)
+    for a in xs:
+        if not isinstance(a, str):
+            raise ValueError(f"{label}: allergen must be str")
+        parse_allergen(a, allow_category=False)
+    return xs
+
+
+def trim_name(n: str) -> str:
+    """Lean ``allergenTrimName``: ASCII space, tab, CR, LF only."""
+    return n.strip(" \t\r\n")
+
+
+def _text_ok(text: str, label: str) -> str:
+    """Unicode hygiene for ids, names and ingredient names."""
+    if not isinstance(text, str):
+        raise ValueError(f"{label}: expected str")
+    if text != trim_name(text) or text != text.strip():
+        raise ValueError(f"{label}: surrounding whitespace in {text!r}")
+    if not text:
+        raise ValueError(f"{label}: blank")
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn") or ch in "\"\\":
+            raise ValueError(f"{label}: forbidden character U+{ord(ch):04X} in {text!r}")
+    if all(unicodedata.category(ch)[0] in "MZ" for ch in text):
+        raise ValueError(f"{label}: no visible character in {text!r}")
+    if unicodedata.category(text[0])[0] == "M":
+        raise ValueError(f"{label}: starts with a combining mark")
+    return text
+
+
+# ---------------------------------------------------------------------------------------------
+# Records (manual __slots__: no __dict__, vars() raises TypeError)
+# ---------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SKU:
+    __slots__ = ("sku_id", "name", "direct", "supplier_cc", "non_major", "free_from", "unknown")
+    sku_id: str
+    name: str
+    direct: tuple
+    supplier_cc: tuple
+    non_major: tuple
+    free_from: tuple
+    unknown: bool
+
+
+@dataclass(frozen=True)
+class Run:
+    __slots__ = ("run_id", "line", "position", "sku", "label", "pal", "cleaning", "parents",
+                 "rank")
+    run_id: int
+    line: str
+    position: int
+    sku: SKU
+    label: tuple
+    pal: tuple
+    cleaning: tuple
+    parents: tuple
+    rank: int
+
+
+NONE = ("none",)
+DRY_BRUSH = ("dry_brush",)
+DEDICATED = ("dedicated",)
+
+
+def wet_wash(cleared, swab_below_lod: bool) -> tuple:
+    if not isinstance(swab_below_lod, bool):
+        raise ValueError("swab_below_lod must be bool")
+    return ("wet_wash", _ag_allergens(cleared, "cleared"), swab_below_lod)
+
+
+def make_sku(sku_id, name, direct, supplier_cc=(), non_major=(), free_from=(),
+             unknown=False) -> SKU:
+    if not isinstance(unknown, bool):
+        raise ValueError("unknown must be bool")
+    return SKU(_text_ok(sku_id, "sku_id"), _text_ok(name, "sku_name"),
+               _ag_allergens(direct, "direct"), _ag_allergens(supplier_cc, "supplier_cc"),
+               tuple(_text_ok(x, "non_major_ingredient") for x in _ag_seq(non_major)),
+               _ag_allergens(free_from, "free_from"), unknown)
+
+
+def make_run(run_id, line, position, sku, cleaning=NONE, *, label=None, pal=(), parents=(),
+             rank=0) -> Run:
+    if not isinstance(sku, SKU):
+        raise ValueError("sku must be an SKU")
+    if not isinstance(cleaning, tuple) or not cleaning or cleaning[0] not in (
+            "none", "dry_brush", "wet_wash", "dedicated"):
+        raise ValueError("bad cleaning action")
+    lab = sku.direct if label is None else _ag_allergens(label, "label")
+    return Run(_ag_int(run_id, "run_id"), _text_ok(line, "line"), _ag_int(position, "position"),
+               sku, lab, _ag_allergens(pal, "pal"), cleaning,
+               tuple(_ag_int(p, "parent") for p in _ag_seq(parents, "parents")),
+               _ag_int(rank, "rank"))
+
+
+# ---------------------------------------------------------------------------------------------
+# CSV validation
+# ---------------------------------------------------------------------------------------------
+
+def _split(cell: str) -> tuple:
+    if cell == "":
+        return ()
+    parts = tuple(cell.split(";"))
+    for p in parts:
+        if p == "" or p != p.strip():
+            raise ValueError(f"empty or padded list item in {cell!r}")
+    return parts
+
+
+def parse_allergen_csv_text(text: str) -> tuple:
+    if not isinstance(text, str):
+        raise ValueError("CSV text must be str")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    if tuple(reader.fieldnames or ()) != CSV_HEADERS:
+        raise ValueError(f"CSV headers must be exactly {CSV_HEADERS}")
+    skus = []
+    for row in reader:
+        if None in row or any(v is None for v in row.values()):
+            raise ValueError("ragged CSV row")
+        direct, cc, ff = [], [], []
+        for tok in _split(row["direct_allergens"]):
+            direct.extend(parse_allergen(tok, allow_category=False))
+        for tok in _split(row["supplier_cc"]):
+            cc.extend(parse_allergen(tok, allow_category=False))
+        for tok in _split(row["free_from_claims"]):
+            ff.extend(parse_allergen(tok, allow_category=True))
+        for seq, label in ((direct, "direct_allergens"), (cc, "supplier_cc"),
+                           (ff, "free_from_claims")):
+            if len(set(seq)) != len(seq):
+                raise ValueError(f"duplicate allergen in {label} of {row['sku_id']!r}")
+        non_major = _split(row["non_major_ingredients"])
+        for ing in non_major:
+            _text_ok(ing, "non_major_ingredient")
+        skus.append(make_sku(row["sku_id"], row["sku_name"], direct, cc, non_major, ff))
+    if not skus:
+        raise ValueError("no SKUs")
+    for attr in ("sku_id", "name"):
+        seen = set()
+        for s in skus:
+            key = unicodedata.normalize("NFC", getattr(s, attr)).casefold()
+            if key in seen:
+                raise ValueError(f"duplicate {attr} after NFC/casefold: {getattr(s, attr)!r}")
+            seen.add(key)
+    for s in skus:
+        if set(s.direct) & set(s.free_from):
+            raise ValueError(f"{s.sku_id}: free-from claim contradicts a direct allergen")
+    return tuple(skus)
+
+
+def load_allergen_skus(path=CANON_CSV) -> tuple:
+    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+        return parse_allergen_csv_text(handle.read())
+
+
+def validate_allergen_csv(path=CANON_CSV) -> bool:
+    load_allergen_skus(path)
+    return True
+
+
+TN = category_members("tree_nut")
+FROZEN_ALLERGEN_SKUS = (
+    SKU("SKU0", "oat_coconut_bar", (), (), ("rolled_oats", "shredded_coconut", "date_paste"),
+        TN + ("peanut", "sesame"), False),
+    SKU("SKU1", "milk_whey_bar", ("milk",), (), ("rolled_oats", "honey"),
+        TN + ("peanut", "sesame"), False),
+    SKU("SKU2", "almond_whey_bar", ("milk", "tree_nut:almond"), (), ("rolled_oats", "inulin"),
+        ("peanut", "sesame"), False),
+    SKU("SKU3", "walnut_whey_bar", ("milk", "tree_nut:walnut"), (),
+        ("rolled_oats", "maple_syrup"), ("peanut", "sesame"), False),
+    SKU("SKU4", "peanut_almond_whey_bar", ("milk", "tree_nut:almond", "peanut"), (),
+        ("rolled_oats", "cocoa"), ("sesame",), False),
+    SKU("SKU5", "sesame_trail_bar", ("milk", "tree_nut:almond", "peanut", "soybean", "sesame"),
+        (), ("rolled_oats", "honey"), (), False),
+    SKU("SKU6", "egg_wheat_milk_bar", ("milk", "egg", "wheat"), (), ("cane_sugar", "vanilla"),
+        TN + ("peanut", "sesame"), False),
+)
+
+# ---------------------------------------------------------------------------------------------
+# Exact mirror of the Lean checker
+# ---------------------------------------------------------------------------------------------
+
+def _runs(runs) -> tuple:
+    rs = _ag_seq(runs, "runs")
+    for r in rs:
+        if not isinstance(r, Run):
+            raise ValueError("runs must contain Run records")
+    return rs
+
+
+def is_effective_wash(c) -> bool:
+    return c[0] == "wet_wash" and c[2] is True
+
+
+def direct_of(r):
+    return () if r.sku.unknown else r.sku.direct
+
+
+def supplier_of(r):
+    return () if r.sku.unknown else r.sku.supplier_cc
+
+
+def unknown_of(r):
+    return ((),) if r.sku.unknown else ()
+
+
+def lookup_run(runs, rid):
+    for r in runs:
+        if r.run_id == rid:
+            return r
+    return None
+
+
+def closure_aux(runs, sel, n, r) -> tuple:
+    if n == 0:
+        return tuple(sel(r))
+    out = list(sel(r))
+    for pid in r.parents:
+        p = lookup_run(runs, pid)
+        if p is not None:
+            out.extend(closure_aux(runs, sel, n - 1, p))
+    return tuple(out)
+
+
+def effective_direct(runs, r):
+    return closure_aux(runs, direct_of, r.rank + 1, r)
+
+
+def effective_supplier_cc(runs, r):
+    return closure_aux(runs, supplier_of, r.rank + 1, r)
+
+
+def effective_unknown(runs, r) -> bool:
+    return len(closure_aux(runs, unknown_of, r.rank + 1, r)) > 0
+
+
+def check_rework_graph_valid(runs) -> bool:
+    runs = _runs(runs)
+    ids = [r.run_id for r in runs]
+    if len(set(ids)) != len(ids):
+        return False
+    for r in runs:
+        for pid in r.parents:
+            p = lookup_run(runs, pid)
+            if p is None or not p.rank < r.rank:
+                return False
+    return True
+
+
+def subset(xs, ys) -> bool:
+    return all(a in ys for a in xs)
+
+
+def disjoint(xs, ys) -> bool:
+    return all(a not in ys for a in xs)
+
+
+def set_eq(xs, ys) -> bool:
+    return subset(xs, ys) and subset(ys, xs)
+
+
+EMPTY_STATE = ((), (), False)
+
+
+def step_cleaning(st, act):
+    res, below, unk = st
+    if is_effective_wash(act):
+        cleared = act[1]
+        return (tuple(a for a in res if a not in cleared),
+                below + tuple(a for a in res if a in cleared), unk)
+    return st
+
+
+def check_run_compliant(runs, st, r) -> bool:
+    res, below, unk = st
+    eff = effective_direct(runs, r)
+    return (not effective_unknown(runs, r) and not unk and subset(eff, r.label)
+            and subset(res, eff)
+            and disjoint(r.sku.free_from, eff + effective_supplier_cc(runs, r) + res + below))
+
+
+def after_run(runs, st, r):
+    res, below, unk = st
+    return (res + effective_direct(runs, r), below, unk or effective_unknown(runs, r))
+
+
+def check_line_from(runs, st, xs) -> bool:
+    for r in xs:
+        st1 = step_cleaning(st, r.cleaning)
+        if not check_run_compliant(runs, st1, r):
+            return False
+        st = after_run(runs, st1, r)
+    return True
+
+
+def line_runs(runs, ln):
+    return tuple(r for r in runs if r.line == ln)
+
+
+def check_positions_increasing(xs) -> bool:
+    return all(a.position < b.position for a, b in zip(xs, xs[1:]))
+
+
+def check_schedule_inputs_valid(runs) -> bool:
+    runs = _runs(runs)
+    return (check_rework_graph_valid(runs)
+            and all(not effective_unknown(runs, r) for r in runs)
+            and all(check_positions_increasing(line_runs(runs, r.line)) for r in runs))
+
+
+def check_schedule_safe(runs) -> bool:
+    runs = _runs(runs)
+    return check_schedule_inputs_valid(runs) and all(
+        check_line_from(runs, EMPTY_STATE, line_runs(runs, r.line)) for r in runs)
+
+
+def evaluate_schedule(runs) -> str:
+    runs = _runs(runs)
+    if not check_schedule_inputs_valid(runs):
+        return "invalid"
+    return "verified" if check_schedule_safe(runs) else "indeterminate"
+
+
+def changeover_wash_count(runs) -> int:
+    return sum(1 for r in _runs(runs) if is_effective_wash(r.cleaning))
+
+
+def incomparable(s, t) -> bool:
+    return not subset(s, t) and not subset(t, s)
+
+
+def check_antichain(K) -> bool:
+    K = _ag_seq(K, "antichain")
+    return all(incomparable(K[i], K[j]) for i in range(len(K)) for j in range(i + 1, len(K)))
+
+
+def check_antichain_covered(runs, K) -> bool:
+    return all(any(set_eq(s, effective_direct(runs, r)) for r in runs) for s in K)
+
+
+def evaluate_schedule_with_antichain(max_washes, runs, K) -> str:
+    max_washes = _ag_int(max_washes, "max_washes")
+    runs = _runs(runs)
+    K = tuple(_ag_allergens(s, "antichain set") for s in _ag_seq(K, "antichain"))
+    if not check_schedule_inputs_valid(runs):
+        return "invalid"
+    if check_antichain(K) and check_antichain_covered(runs, K) and max_washes + 1 < len(K):
+        return "infeasible"
+    if check_schedule_safe(runs) and changeover_wash_count(runs) <= max_washes:
+        return "verified"
+    return "indeterminate"
+
+
+def check_nine_bit_line(xs) -> bool:
+    """Mirror of Lean ``checkNineBitLineFrom []``."""
+    res = ()
+    for r in _runs(xs):
+        cats = tuple(category_of(a) for a in direct_of(r))
+        if is_effective_wash(r.cleaning):
+            cleared = {category_of(a) for a in r.cleaning[1]}
+            res = tuple(c for c in res if c not in cleared)
+        label_cats = {category_of(a) for a in r.label}
+        if not all(c in cats for c in res) or not all(c in label_cats for c in cats):
+            return False
+        res = res + cats
+    return True
+
+
+def run_state_before(runs, r):
+    st = EMPTY_STATE
+    for x in line_runs(runs, r.line):
+        st1 = step_cleaning(st, x.cleaning)
+        if x.run_id == r.run_id:
+            return st1
+        st = after_run(runs, st1, x)
+    return None
+
+
+def check_strict_dedicated_free(runs, r) -> bool:
+    st = run_state_before(_runs(runs), r)
+    return st is not None and st[0] == () and st[1] == () and not st[2]
+
+
+def check_strict_dedicated_safe(runs) -> bool:
+    runs = _runs(runs)
+    return check_schedule_safe(runs) and all(
+        check_strict_dedicated_free(runs, r) for r in runs if r.cleaning == DEDICATED)
+
+
+DESIGNATED_LINES = ("Line_A", "Line_B")
+
+
+def check_designated_inputs(runs) -> bool:
+    runs = _runs(runs)
+    names_ok = all(trim_name(x) == x and x != "" for r in runs for x in (r.sku.sku_id, r.sku.name))
+    consistent = all((a.sku.sku_id != b.sku.sku_id or a.sku == b.sku)
+                     and (a.sku.name != b.sku.name or a.sku == b.sku) for a in runs for b in runs)
+    return (all(r.line in DESIGNATED_LINES for r in runs) and names_ok and consistent
+            and all(not r.sku.unknown for r in runs) and check_schedule_inputs_valid(runs))
+
+
+def evaluate_designated_plant_schedule(runs) -> str:
+    runs = _runs(runs)
+    if not check_designated_inputs(runs):
+        return "invalid"
+    return "verified" if check_schedule_safe(runs) else "indeterminate"
+
+
+def evaluate_frozen_allergen_schedule(runs) -> str:
+    runs = _runs(runs)
+    if not (check_designated_inputs(runs) and all(r.sku in FROZEN_ALLERGEN_SKUS for r in runs)):
+        return "invalid"
+    return "verified" if check_schedule_safe(runs) else "indeterminate"
+
+
+# ---------------------------------------------------------------------------------------------
+# Dilworth solver: maximum antichain and minimum chain cover
+# ---------------------------------------------------------------------------------------------
+
+def max_antichain(skus) -> tuple:
+    """Largest set of SKUs with pairwise incomparable direct sets (brute force, n <= 16);
+    ties broken by the first subset in combination order."""
+    skus = _ag_seq(skus, "skus")
+    if len(skus) > 16:
+        raise ValueError("max_antichain: too many SKUs for exhaustive search")
+    for k in range(len(skus), 0, -1):
+        for combo in itertools.combinations(range(len(skus)), k):
+            sets = [skus[i].direct for i in combo]
+            if check_antichain(sets):
+                return tuple(skus[i] for i in combo)
+    return ()
+
+
+def _strictly_below(a: SKU, b: SKU, ia: int, ib: int) -> bool:
+    sa, sb = set(a.direct), set(b.direct)
+    return sa < sb or (sa == sb and ia < ib)
+
+
+def min_chain_cover(skus) -> tuple:
+    """Minimum chain decomposition by maximum bipartite matching (Dilworth / Fulkerson)."""
+    skus = _ag_seq(skus, "skus")
+    n = len(skus)
+    match_r = [-1] * n
+
+    def augment(u, seen):
+        for v in range(n):
+            if v not in seen and _strictly_below(skus[u], skus[v], u, v):
+                seen.add(v)
+                if match_r[v] == -1 or augment(match_r[v], seen):
+                    match_r[v] = u
+                    return True
+        return False
+
+    for u in range(n):
+        augment(u, set())
+    succ = {match_r[v]: v for v in range(n) if match_r[v] != -1}
+    heads = [u for u in range(n) if u not in set(succ.values())]
+    chains = []
+    for h in heads:
+        chain, u = [h], h
+        while u in succ:
+            u = succ[u]
+            chain.append(u)
+        chains.append(tuple(skus[i] for i in chain))
+    return tuple(chains)
+
+
+def greedy_wash_schedule(order, line="Line_A") -> tuple:
+    """Runs in the given SKU order; before a run, a passing wet wash clears exactly the residue
+    that the run does not contain (and nothing when the residue already fits)."""
+    runs, residue = [], ()
+    for pos, s in enumerate(order):
+        cleaning = NONE
+        if not subset(residue, s.direct):
+            cleared = tuple(dict.fromkeys(a for a in residue if a not in s.direct))
+            cleaning = wet_wash(cleared, True)
+            residue = tuple(a for a in residue if a not in cleared)
+        runs.append(make_run(pos, line, pos, s, cleaning))
+        residue = residue + s.direct
+    return tuple(runs)
+
+
+def optimal_single_line_schedule(skus, line="Line_A"):
+    """Minimum-wash safe single-line schedule by exhaustive search over orders (n <= 8), with
+    greedy changeover washes. Stops as soon as the Dilworth lower bound (largest antichain
+    minus one) is met, so a returned schedule with that many washes is optimal. A minimum chain
+    cover alone is not enough: free-from claims are checked against below-LOD history, so some
+    chain orders are unsafe."""
+    skus = _ag_seq(skus, "skus")
+    if len(skus) > 8:
+        raise ValueError("optimal_single_line_schedule: too many SKUs for exhaustive search")
+    bound = max(len(max_antichain(skus)) - 1, 0)
+    best = None
+    for order in itertools.permutations(skus):
+        runs = greedy_wash_schedule(order, line)
+        if check_schedule_safe(runs):
+            if best is None or changeover_wash_count(runs) < changeover_wash_count(best):
+                best = runs
+                if changeover_wash_count(best) == bound:
+                    break
+    return best
+
+
+# ---------------------------------------------------------------------------------------------
+# Benchmarks (SPEC.md §13.3)
+# ---------------------------------------------------------------------------------------------
+
+def sku_map(skus) -> MappingProxyType:
+    return MappingProxyType({s.sku_id: s for s in skus})
+
+
+def seq_runs(skus, plan, line="Line_A", start=0):
+    """``plan``: iterable of (sku_id, cleaning)."""
+    m = sku_map(skus)
+    return tuple(make_run(start + i, line, i, m[sid], c) for i, (sid, c) in enumerate(plan))
+
+
+W = "tree_nut:walnut"
+
+
+def benchmarks(skus) -> MappingProxyType:
+    m = sku_map(skus)
+    d = {}
+    d["b1"] = seq_runs(skus, [(s, NONE) for s in ("SKU0", "SKU1", "SKU2", "SKU4", "SKU5")])
+    d["catalog6"] = seq_runs(skus, [(f"SKU{i}", NONE) for i in range(6)])
+    d["catalog7"] = seq_runs(skus, [(f"SKU{i}", NONE) for i in range(7)])
+    d["b2opt"] = seq_runs(skus, [("SKU0", NONE), ("SKU1", NONE), ("SKU3", NONE),
+                                 ("SKU2", wet_wash((W,), True)), ("SKU4", NONE),
+                                 ("SKU5", NONE)])
+    d["b2ninebit"] = seq_runs(skus, [(s, NONE) for s in
+                                     ("SKU0", "SKU1", "SKU3", "SKU2", "SKU4", "SKU5")])
+    d["b3opt"] = seq_runs(skus, [("SKU0", NONE), ("SKU1", NONE), ("SKU6", NONE),
+                                 ("SKU3", wet_wash(("egg", "wheat"), True)),
+                                 ("SKU2", wet_wash((W,), True)), ("SKU4", NONE),
+                                 ("SKU5", NONE)])
+    s4 = m["SKU4"]
+    d["b4"] = (
+        make_run(0, "Line_A", 0, m["SKU5"]),
+        make_run(1, "Line_A", 1, s4, label=s4.direct + ("soybean", "sesame"), parents=(0,),
+                 rank=1),
+        make_run(2, "Line_A", 2, m["SKU2"], parents=(1,), rank=2),
+    )
+    d["b5cycle"] = (make_run(0, "Line_A", 0, m["SKU1"], parents=(1,), rank=0),
+                    make_run(1, "Line_A", 1, m["SKU1"], parents=(0,), rank=1))
+    unk = SKU("SKU_U", "undocumented_lot", (), (), ("rolled_oats",), (), True)
+    d["b5unknown"] = (make_run(0, "Line_A", 0, unk),)
+    d["b5pal"] = (make_run(0, "Line_A", 0, m["SKU3"]),
+                  make_run(1, "Line_A", 1, m["SKU2"], pal=(W,)))
+    d["b5dry"] = seq_runs(skus, [("SKU3", NONE), ("SKU2", DRY_BRUSH)])
+    d["b5failed"] = seq_runs(skus, [("SKU3", NONE), ("SKU2", wet_wash((W,), False))])
+    d["b5passed"] = seq_runs(skus, [("SKU3", NONE), ("SKU2", wet_wash((W,), True))])
+    s5 = m["SKU5"]
+    d["b5clash"] = (make_run(0, "Line_A", 0, s5),
+                    make_run(1, "Line_A", 1, m["SKU2"], label=s5.direct, parents=(0,), rank=1))
+    d["b6"] = seq_runs(skus, [("SKU0", NONE)])
+    d["b7dedicated"] = (make_run(0, "Line_B", 0, m["SKU0"], DEDICATED),)
+    d["b7milk"] = seq_runs(skus, [("SKU1", NONE), ("SKU0", wet_wash(("milk",), True))])
+    d["b7walnut"] = seq_runs(skus, [("SKU3", NONE), ("SKU0", wet_wash(("milk", W), True))])
+    d["K2"] = (m["SKU2"].direct, m["SKU3"].direct)
+    d["K3"] = (m["SKU2"].direct, m["SKU3"].direct, m["SKU6"].direct)
+    return MappingProxyType(d)
+
+
+def verify_benchmarks(skus) -> MappingProxyType:
+    """Every Phase 9 benchmark, re-checked in the mirror. Raises AssertionError on any miss."""
+    b = benchmarks(skus)
+    m = sku_map(skus)
+    out = {}
+
+    def need(cond, msg):
+        if not cond:
+            raise AssertionError(f"Phase 9 benchmark failed: {msg}")
+
+    need(evaluate_schedule(b["b1"]) == "verified" and changeover_wash_count(b["b1"]) == 0, "B1")
+    need(check_antichain(b["K2"]) and check_antichain(b["K3"]), "K2/K3 antichains")
+    need(evaluate_schedule_with_antichain(0, b["catalog6"], b["K2"]) == "infeasible", "B2 0-wash")
+    need(evaluate_schedule_with_antichain(1, b["b2opt"], b["K2"]) == "verified"
+         and changeover_wash_count(b["b2opt"]) == 1, "B2 1-wash")
+    need(check_nine_bit_line(b["b2ninebit"]) and changeover_wash_count(b["b2ninebit"]) == 0
+         and evaluate_schedule(b["b2ninebit"]) == "indeterminate", "B2 9-bit")
+    need(evaluate_schedule_with_antichain(1, b["catalog7"], b["K3"]) == "infeasible", "B3 1-wash")
+    need(evaluate_schedule_with_antichain(2, b["b3opt"], b["K3"]) == "verified"
+         and changeover_wash_count(b["b3opt"]) == 2, "B3 2-wash")
+    r2 = b["b4"][2]
+    need(evaluate_schedule(b["b4"]) == "indeterminate" and "sesame" in
+         effective_direct(b["b4"], r2) and "sesame" not in r2.label, "B4")
+    need(evaluate_schedule(b["b5cycle"]) == "invalid", "B5 cycle")
+    need(evaluate_schedule(b["b5unknown"]) == "invalid", "B5 unknown")
+    for key in ("b5pal", "b5dry", "b5failed", "b5clash"):
+        need(evaluate_schedule(b[key]) == "indeterminate", key)
+    need(evaluate_schedule(b["b5passed"]) == "verified", "B5 passing-swab control")
+    need(evaluate_schedule(b["b6"]) == "verified" and changeover_wash_count(b["b6"]) == 0
+         and "shredded_coconut" in m["SKU0"].non_major and m["SKU0"].direct == (), "B6")
+    ded = b["b7dedicated"]
+    need(check_strict_dedicated_safe(ded) and check_strict_dedicated_free(ded, ded[0]), "B7 Line_B")
+    milk = b["b7milk"]
+    need(check_schedule_safe(milk) and not check_strict_dedicated_free(milk, milk[1])
+         and "milk" in run_state_before(milk, milk[1])[1], "B7 Line_A milk")
+    need(evaluate_schedule(b["b7walnut"]) == "indeterminate", "B7 walnut vs tree-nut-free")
+    for key in ("b1", "b2opt", "b3opt", "b6", "b7dedicated", "b7milk"):
+        need(evaluate_frozen_allergen_schedule(b[key]) == "verified", f"Tier 3 {key}")
+    # Dilworth certificates for the optimal wash counts.
+    six, seven = tuple(skus[:6]), tuple(skus[:7])
+    need(len(max_antichain(six)) == 2 and len(min_chain_cover(six)) == 2, "Dilworth 6")
+    need(len(max_antichain(seven)) == 3 and len(min_chain_cover(seven)) == 3, "Dilworth 7")
+    opt6, opt7 = optimal_single_line_schedule(six), optimal_single_line_schedule(seven)
+    need(opt6 is not None and changeover_wash_count(opt6) == 1, "solver 6")
+    need(opt7 is not None and changeover_wash_count(opt7) == 2, "solver 7")
+    out["max_antichain_6"] = tuple(s.sku_id for s in max_antichain(six))
+    out["max_antichain_7"] = tuple(s.sku_id for s in max_antichain(seven))
+    return MappingProxyType(out)
+
+
+# ---------------------------------------------------------------------------------------------
+# Lean emission
+# ---------------------------------------------------------------------------------------------
+
+def lean_str(text: str) -> str:
+    """Lean string literal (same escaping as the Phase 6-8.1 emitter)."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 0x20 or 0x7F <= o <= 0xFF:
+            out.append(f"\\x{o:02x}")
+        elif 0xFF < o <= 0xFFFF:
+            out.append(f"\\u{o:04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def lean_free_from(ff: tuple) -> str:
+    """Render free-from claims, folding complete species categories into ``categoryMembers``."""
+    parts, rest = [], list(ff)
+    for cat in CATEGORIES:
+        members = category_members(cat)
+        if cat in SPECIES and all(a in rest for a in members):
+            parts.append(f"categoryMembers .{LEAN_CATEGORY[cat]}")
+            rest = [a for a in rest if a not in members]
+    if rest or not parts:
+        parts.append(lean_allergen_list(rest))
+    return " ++ ".join(parts)
+
+
+def lean_sku(s: SKU) -> str:
+    prof = ".unknown" if s.unknown else (
+        f".declared {lean_allergen_list(s.direct)} {lean_allergen_list(s.supplier_cc)}")
+    nm = "[" + ", ".join(lean_str(x) for x in s.non_major) + "]"
+    return (f"⟨{lean_str(s.sku_id)}, {lean_str(s.name)}, {prof},\n    {nm},\n"
+            f"    {lean_free_from(s.free_from)}⟩")
+
+
+def lean_cleaning(c) -> str:
+    if c == NONE:
+        return ".none"
+    if c == DRY_BRUSH:
+        return ".dryBrush"
+    if c == DEDICATED:
+        return ".dedicatedLine"
+    return f"(.validatedWetWash {lean_allergen_list(c[1])} {'true' if c[2] else 'false'})"
+
+
+def lean_run(r: Run, catalog) -> str:
+    """``catalog``: mapping sku_id -> (Lean name, SKU)."""
+    entry = catalog.get(r.sku.sku_id)
+    if entry is None or entry[1] != r.sku:
+        raise ValueError(f"run {r.run_id} uses a SKU outside the emitted catalog")
+    sk = entry[0]
+    label = "(skuDirect " + sk + ")" if r.label == r.sku.direct else lean_allergen_list(r.label)
+    return (f"⟨{r.run_id}, {lean_str(r.line)}, {r.position}, {sk}, {label}, "
+            f"{lean_allergen_list(r.pal)}, {lean_cleaning(r.cleaning)}, "
+            f"[{', '.join(str(p) for p in r.parents)}], {r.rank}⟩")
+
+
+def lean_runs(runs, catalog) -> str:
+    return "[\n  " + ",\n  ".join(lean_run(r, catalog) for r in runs) + "]"
+
+
+LEAN_TEMPLATE_P9 = r'''-- GENERATED by python/allergen_verify.py --emit-phase9 from @@provenance@@.
+-- Do not edit by hand. Phase 9 (SPEC.md §13, Option 9B): AllergenGraph benchmarks B1-B7 on the
+-- zero-import module `AllergenGraph.lean`. Taxonomy: 21 U.S.C. § 343(w) (FALCPA; sesame under
+-- the FASTER Act 2021) with FDA's Final Guidance, Edition 5 (Jan 2025): 12 recognized tree
+-- nuts, coconut not a major tree nut (declared by common name under 21 CFR § 101.4).
+-- Line rules: 21 CFR § 117.135(c)(2)(i) cross-contact, (c)(2)(ii) labeling, (c)(3) sanitation.
+-- Trusted, not proved: swab limit of detection and swab-site selection, supplier allergen COA
+-- honesty, adherence to validated sanitation SOPs, clinical eliciting doses, non-U.S. allergen
+-- lists. The SKU rows in data/allergen_skus.csv are synthetic benchmark specifications.
+-- Free-from claims at category level ("tree_nut") cover every recognized species of that
+-- category (`categoryMembers`).
+import RobustFormulation.AllergenGraph
+
+namespace RobustFormulation.Phase9Witnesses
+open RobustFormulation.AllergenGraph
+
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 100000
+
+/-- Declared direct allergens of an SKU (empty for `.unknown`). -/
+def skuDirect (s : AllergenSKU) : List Allergen :=
+  match s.profile with
+  | .declared d _ => d
+  | .unknown => []
+
+@@sku_defs@@
+
+/-- The frozen 7-SKU catalog, in CSV order. -/
+def skus7 : List AllergenSKU := @@skus7@@
+
+/-- An undocumented ingredient lot (B5): its profile is `.unknown`. -/
+def skuUnknown : AllergenSKU :=
+  @@sku_unknown@@
+
+/-! ## Tier 3: frozen catalog -/
+
+/-- Tier 2 designated checks plus: every run uses an SKU of the frozen catalog `skus7`. -/
+def checkFrozenAllergenSchedule (runs : List ProductionRun) : Bool :=
+  checkDesignatedPlantSchedule runs && runs.all (fun r => decide (r.sku ∈ skus7))
+
+def evaluateFrozenAllergenSchedule (runs : List ProductionRun) : AllergenVerdict :=
+  if !(checkDesignatedInputs runs && runs.all (fun r => decide (r.sku ∈ skus7))) then .invalid
+  else if checkScheduleSafe runs then .verified
+  else .indeterminate
+
+theorem checkFrozenAllergenSchedule_sound {runs : List ProductionRun}
+    (h : checkFrozenAllergenSchedule runs = true) :
+    ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
+    (∀ r ∈ runs, r.sku ∈ skus7) := by
+  simp only [checkFrozenAllergenSchedule, Bool.and_eq_true, List.all_eq_true,
+    decide_eq_true_eq] at h
+  have hd := checkDesignatedPlantSchedule_sound h.1
+  exact ⟨hd.1, hd.2.1, h.2⟩
+
+theorem evaluateFrozenAllergenSchedule_sound {runs : List ProductionRun}
+    (h : evaluateFrozenAllergenSchedule runs = .verified) :
+    checkFrozenAllergenSchedule runs = true := by
+  unfold evaluateFrozenAllergenSchedule at h
+  unfold checkFrozenAllergenSchedule checkDesignatedPlantSchedule
+  cases h1 : checkDesignatedInputs runs <;>
+  cases h2 : runs.all (fun r => decide (r.sku ∈ skus7)) <;>
+  cases h3 : checkScheduleSafe runs <;> simp_all
+
+theorem evaluateFrozenAllergenSchedule_verified_sound {runs : List ProductionRun}
+    (h : evaluateFrozenAllergenSchedule runs = .verified) :
+    ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
+    (∀ r ∈ runs, r.sku ∈ skus7) :=
+  checkFrozenAllergenSchedule_sound (evaluateFrozenAllergenSchedule_sound h)
+
+/-! ## B1: 5-SKU chain on `Line_A`, zero washes -/
+
+def b1Runs : List ProductionRun := @@runs_b1@@
+
+theorem B1_chain_zero_wash :
+    evaluateSchedule b1Runs = .verified ∧ changeoverWashCount b1Runs = 0 ∧
+    evaluateFrozenAllergenSchedule b1Runs = .verified := by
+  decide +kernel
+
+/-! ## B2: 6-SKU antichain `K₂ = {SKU2 almond, SKU3 walnut}` -/
+
+def K2 : List (List Allergen) := [skuDirect sku2, skuDirect sku3]
+
+theorem K2_antichain : checkAntichain K2 = true := by decide +kernel
+
+/-- Every safe single-line order of any runs producing `K₂` (in particular all `6! = 720`
+    orders of SKU0..SKU5) needs at least one effective wash. -/
+theorem B2_zero_wash_infeasible_all_orders :
+    ∀ (ctx sched : List ProductionRun) (st : LineState),
+      checkLineFrom ctx st sched = true → CoversAntichain ctx sched K2 →
+      1 ≤ changeoverWashCount sched := by
+  intro ctx sched st h hc
+  exact antichain_wash_lower_bound ctx sched st K2 h (checkAntichain_sound K2_antichain) hc
+
+def catalog6 : List ProductionRun := @@runs_catalog6@@
+
+theorem B2_zero_wash_infeasible : evaluateScheduleWithAntichain 0 catalog6 K2 = .infeasible := by
+  decide +kernel
+
+def b2Opt : List ProductionRun := @@runs_b2opt@@
+
+theorem B2_one_wash_optimal :
+    evaluateScheduleWithAntichain 1 b2Opt K2 = .verified ∧ changeoverWashCount b2Opt = 1 ∧
+    evaluateFrozenAllergenSchedule b2Opt = .verified := by
+  decide +kernel
+
+def b2NineBit : List ProductionRun := @@runs_b2ninebit@@
+
+/-- A 9-bit category mask accepts `[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]` at zero washes, but
+    walnut residue then reaches the almond bar, whose label does not declare walnut. -/
+theorem B2_nineBit_false_zero_wash_separation :
+    checkNineBitLineFrom [] b2NineBit = true ∧ changeoverWashCount b2NineBit = 0 ∧
+    evaluateSchedule b2NineBit = .indeterminate ∧
+    Allergen.treeNut .walnut ∈ skuDirect sku3 ∧ Allergen.treeNut .walnut ∉ skuDirect sku2 := by
+  decide +kernel
+
+/-! ## B3: 7-SKU antichain `K₃ = {SKU2, SKU3, SKU6}` -/
+
+def K3 : List (List Allergen) := [skuDirect sku2, skuDirect sku3, skuDirect sku6]
+
+theorem K3_antichain : checkAntichain K3 = true := by decide +kernel
+
+/-- Every safe single-line order producing `K₃` (in particular all `7! = 5,040` orders of
+    SKU0..SKU6) needs at least two effective washes. -/
+theorem B3_one_wash_infeasible_all_orders :
+    ∀ (ctx sched : List ProductionRun) (st : LineState),
+      checkLineFrom ctx st sched = true → CoversAntichain ctx sched K3 →
+      2 ≤ changeoverWashCount sched := by
+  intro ctx sched st h hc
+  exact antichain_wash_lower_bound ctx sched st K3 h (checkAntichain_sound K3_antichain) hc
+
+def catalog7 : List ProductionRun := @@runs_catalog7@@
+
+theorem B3_one_wash_infeasible : evaluateScheduleWithAntichain 1 catalog7 K3 = .infeasible := by
+  decide +kernel
+
+def b3Opt : List ProductionRun := @@runs_b3opt@@
+
+theorem B3_two_wash_optimal :
+    evaluateScheduleWithAntichain 2 b3Opt K3 = .verified ∧ changeoverWashCount b3Opt = 2 ∧
+    evaluateFrozenAllergenSchedule b3Opt = .verified := by
+  decide +kernel
+
+/-! ## B4: two-hop rework recall trap -/
+
+/-- Run 0 (SKU5, with sesame) is reworked into run 1 (SKU4, label adds soybean and sesame),
+    which is reworked into run 2 (SKU2, label omits sesame). -/
+def b4Runs : List ProductionRun := @@runs_b4@@
+
+theorem B4_two_hop_reachable : ReworkReachable b4Runs 0 2 :=
+  ReworkReachable.trans
+    (ReworkReachable.edge (r := b4Runs[1]'(by decide)) (by decide +kernel) (by decide +kernel))
+    (ReworkReachable.edge (r := b4Runs[2]'(by decide)) (by decide +kernel) (by decide +kernel))
+
+theorem B4_sesame_carried :
+    SubSet (directOf (b4Runs[0]'(by decide))) (effectiveDirect b4Runs (b4Runs[2]'(by decide))) :=
+  (rework_transitive_sound (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    B4_two_hop_reachable).1
+
+theorem B4_recall_trap :
+    evaluateSchedule b4Runs = .indeterminate ∧
+    Allergen.sesame ∈ effectiveDirect b4Runs (b4Runs[2]'(by decide)) ∧
+    Allergen.sesame ∉ (b4Runs[2]'(by decide)).declaredLabel := by
+  decide +kernel
+
+/-! ## B5: adversarial rejections -/
+
+def b5Cycle : List ProductionRun := @@runs_b5cycle@@
+
+theorem B5_cycle_invalid : evaluateSchedule b5Cycle = .invalid := by decide +kernel
+
+def b5Unknown : List ProductionRun := @@runs_b5unknown@@
+
+theorem B5_unknown_invalid : evaluateSchedule b5Unknown = .invalid := by decide +kernel
+
+/-- Walnut bar then almond bar with no wash; the almond run carries a "may contain walnut"
+    statement, which does not satisfy cross-contact control. -/
+def b5Pal : List ProductionRun := @@runs_b5pal@@
+
+theorem B5_pal_indeterminate :
+    evaluateSchedule b5Pal = .indeterminate ∧
+    (b5Pal[1]'(by decide)).palDeclared = [.treeNut .walnut] := by
+  decide +kernel
+
+def b5Dry : List ProductionRun := @@runs_b5dry@@
+
+theorem B5_dryBrush_indeterminate : evaluateSchedule b5Dry = .indeterminate := by decide +kernel
+
+def b5Failed : List ProductionRun := @@runs_b5failed@@
+
+theorem B5_failed_swab_indeterminate : evaluateSchedule b5Failed = .indeterminate := by
+  decide +kernel
+
+/-- Control: the same changeover with a passing swab is verified. -/
+def b5Passed : List ProductionRun := @@runs_b5passed@@
+
+theorem B5_passing_swab_verified : evaluateSchedule b5Passed = .verified := by decide +kernel
+
+/-- Rework of the sesame trail bar into the almond bar clashes with its sesame-free claim, even
+    with every reworked allergen on the label. -/
+def b5Clash : List ProductionRun := @@runs_b5clash@@
+
+theorem B5_rework_free_from_clash : evaluateSchedule b5Clash = .indeterminate := by
+  decide +kernel
+
+/-! ## B6: FDA Edition 5 coconut boundary -/
+
+def b6Runs : List ProductionRun := @@runs_b6@@
+
+theorem B6_coconut_not_major :
+    evaluateSchedule b6Runs = .verified ∧ changeoverWashCount b6Runs = 0 ∧
+    "shredded_coconut" ∈ sku0.nonMajorIngredients ∧ skuDirect sku0 = [] ∧
+    evaluateFrozenAllergenSchedule b6Runs = .verified := by
+  decide +kernel
+
+/-! ## B7: dedicated line versus a line washed to below LOD -/
+
+def b7Dedicated : List ProductionRun := @@runs_b7dedicated@@
+
+theorem B7_dedicated_strict :
+    checkStrictDedicatedSafe b7Dedicated = true ∧
+    checkStrictDedicatedFree b7Dedicated (b7Dedicated[0]'(by decide)) = true ∧
+    evaluateFrozenAllergenSchedule b7Dedicated = .verified := by
+  decide +kernel
+
+theorem B7_dedicated_sound : StrictDedicatedSafe b7Dedicated :=
+  checkStrictDedicatedSafe_sound B7_dedicated_strict.1
+
+/-- Milk bar, passing milk wet wash, then SKU0: safe under 21 CFR § 117.135, but milk is in the
+    below-LOD history, so the run is not strictly dedicated-free. -/
+def b7Milk : List ProductionRun := @@runs_b7milk@@
+
+theorem B7_washed_not_dedicated :
+    checkScheduleSafe b7Milk = true ∧
+    checkStrictDedicatedFree b7Milk (b7Milk[1]'(by decide)) = false ∧
+    (runStateBefore b7Milk (b7Milk[1]'(by decide))).map
+      (fun st => decide (Allergen.milk ∈ st.belowLODHistory)) = some true := by
+  decide +kernel
+
+/-- Walnut bar, passing wash, then SKU0: walnut washed below LOD still conflicts with SKU0's
+    tree-nut-free claim (free-from claims are checked against below-LOD history). -/
+def b7Walnut : List ProductionRun := @@runs_b7walnut@@
+
+theorem B7_walnut_history_blocks_free_from : evaluateSchedule b7Walnut = .indeterminate := by
+  decide +kernel
+
+end RobustFormulation.Phase9Witnesses
+'''
+
+
+def canonical_provenance(csv_path: Path, skus) -> str:
+    with Path(csv_path).open("r", encoding="utf-8", newline="") as handle:
+        src = handle.read()
+    canon = None
+    if CANON_CSV.exists():
+        with CANON_CSV.open("r", encoding="utf-8", newline="") as handle:
+            canon = handle.read()
+    if canon is not None and src == canon:
+        return "data/allergen_skus.csv"
+    if tuple(skus) == FROZEN_ALLERGEN_SKUS:
+        return ("data/allergen_skus.csv contract (matches FROZEN_ALLERGEN_SKUS; source text "
+                "differs from data/allergen_skus.csv)")
+    return "CUSTOM CSV, differs from FROZEN_ALLERGEN_SKUS"
+
+
+
+def render_witnesses(csv_path=CANON_CSV) -> str:
+    """Return the full Phase9Witnesses.lean text. Verifies every benchmark first."""
+    skus = load_allergen_skus(csv_path)
+    if len(skus) != 7 or tuple(s.sku_id for s in skus) != tuple(f"SKU{i}" for i in range(7)):
+        raise ValueError("Phase 9 emission needs exactly SKU0..SKU6 in order")
+    verify_benchmarks(skus)
+    bm = benchmarks(skus)
+    catalog = {s.sku_id: (f"sku{i}", s) for i, s in enumerate(skus)}
+    unk = bm["b5unknown"][0].sku
+    catalog[unk.sku_id] = ("skuUnknown", unk)
+    sku_defs = "\n\n".join(
+        f"/-- {s.sku_id} `{s.name}` (CSV row {i + 1}). -/\ndef sku{i} : AllergenSKU :=\n  {lean_sku(s)}"
+        for i, s in enumerate(skus))
+    tok = {
+        "provenance": canonical_provenance(csv_path, skus),
+        "sku_defs": sku_defs,
+        "sku_unknown": lean_sku(unk),
+        "skus7": "[" + ", ".join(f"sku{i}" for i in range(7)) + "]",
+    }
+    for key in ("b1", "catalog6", "catalog7", "b2opt", "b2ninebit", "b3opt", "b4", "b5cycle",
+                "b5unknown", "b5pal", "b5dry", "b5failed", "b5passed", "b5clash", "b6",
+                "b7dedicated", "b7milk", "b7walnut"):
+        tok["runs_" + key] = lean_runs(bm[key], catalog)
+    return fill_template(LEAN_TEMPLATE_P9, tok)
+
+
+def fill_template(template: str, tok) -> str:
+    """Single-pass substitution: the token set must equal the template's placeholders, and
+    inserted text is never rescanned (a name such as ``lot_@@provenance@@`` stays literal)."""
+    placeholders = set(re.findall(r"@@([a-z0-9_]+)@@", template))
+    if placeholders != set(tok):
+        raise ValueError(f"template/token mismatch: missing {sorted(placeholders - set(tok))}, "
+                         f"unused {sorted(set(tok) - placeholders)}")
+    return re.sub(r"@@([a-z0-9_]+)@@", lambda mm: tok[mm.group(1)], template)
+
+
+def emit_phase9(out_path, csv_path=CANON_CSV) -> str:
+    text = render_witnesses(csv_path)  # verification happens before the file is opened
+    with Path(out_path).open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return text
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--csv", default=str(CANON_CSV))
+    ap.add_argument("--validate-csv", action="store_true")
+    ap.add_argument("--emit-phase9", metavar="PATH")
+    args = ap.parse_args(argv)
+    if args.validate_csv:
+        skus = load_allergen_skus(args.csv)
+        print(f"OK: {len(skus)} SKUs in {args.csv}")
+    if args.emit_phase9:
+        emit_phase9(args.emit_phase9, args.csv)
+        print(f"wrote {args.emit_phase9}")
+    if not (args.validate_csv or args.emit_phase9):
+        skus = load_allergen_skus(args.csv)
+        info = verify_benchmarks(skus)
+        print("all Phase 9 benchmarks hold:", dict(info))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

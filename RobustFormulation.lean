@@ -26,4 +26,7 @@ import RobustFormulation.Phase8Regressions
 import RobustFormulation.BioOperational
 import RobustFormulation.Phase8_1Witnesses
 import RobustFormulation.Phase8_1Regressions
+import RobustFormulation.AllergenGraph
+import RobustFormulation.Phase9Witnesses
+import RobustFormulation.Phase9Regressions
 import RobustFormulation.AxiomAudit

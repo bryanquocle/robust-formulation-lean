@@ -50,8 +50,8 @@ jobs:
           out=$(lake env lean RobustFormulation/AxiomAudit.lean)
           count=$(printf '%s\n' "$out" | grep -cE 'depends on axioms:|does not depend on any axioms')
           echo "Audited theorem count: $count"
-          if [ "$count" -ne 1059 ]; then
-            echo "Expected 1059 audited theorems, got $count"
+          if [ "$count" -ne 1182 ]; then
+            echo "Expected 1182 audited theorems, got $count"
             exit 1
           fi
           if printf '%s\n' "$out" | grep -qE 'sorryAx|ofReduceBool|trustCompiler|native_decide'; then
@@ -75,3 +75,6 @@ jobs:
 
       - name: Run Python tests & 7-file byte-identity verification
         run: python -m unittest python/test_solve_and_emit.py
+
+      - name: Run Phase 9 AllergenGraph tests (stdlib only) & Phase9Witnesses byte identity
+        run: python -m unittest python/test_allergen_verify.py
