@@ -50,8 +50,8 @@ jobs:
           out=$(lake env lean RobustFormulation/AxiomAudit.lean)
           count=$(printf '%s\n' "$out" | grep -cE 'depends on axioms:|does not depend on any axioms')
           echo "Audited theorem count: $count"
-          if [ "$count" -ne 1236 ]; then
-            echo "Expected 1236 audited theorems, got $count"
+          if [ "$count" -ne 1246 ]; then
+            echo "Expected 1246 audited theorems, got $count"
             exit 1
           fi
           if printf '%s\n' "$out" | grep -qE 'sorryAx|ofReduceBool|trustCompiler|native_decide'; then

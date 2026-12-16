@@ -1274,3 +1274,15 @@ import RobustFormulation.Phase9Regressions
 #print axioms RobustFormulation.Phase9Gate3.b4_isolated_pass
 #print axioms RobustFormulation.Phase9Gate3.covers_catalog_b1_b3
 #print axioms RobustFormulation.Phase9Gate3.empty_schedule_safe_but_uncovered
+
+-- Phase 9 Gate 3 R01 (scoped precautionary labeling, non-deadlock)
+#print axioms RobustFormulation.AllergenGraph.runCompliant_pal_witness
+#print axioms RobustFormulation.AllergenGraph.runCompliant_satisfiable
+#print axioms RobustFormulation.AllergenGraph.labelConsistent_satisfiable
+#print axioms RobustFormulation.AllergenGraph.checkRunCompliant_pal_witness
+#print axioms RobustFormulation.Phase9Gate3.r01_caseA_carryover_overlap
+#print axioms RobustFormulation.Phase9Gate3.r01_caseB_single_run_overlap
+#print axioms RobustFormulation.Phase9Gate3.r01_caseC_cross_line_rework_overlap
+#print axioms RobustFormulation.Phase9Gate3.r01_non_overlap_control
+#print axioms RobustFormulation.Phase9Gate3.r01_mixed_overlap
+#print axioms RobustFormulation.Phase9Gate3.r01_caseA_pal_witness

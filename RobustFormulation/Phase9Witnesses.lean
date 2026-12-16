@@ -7,8 +7,14 @@
 -- § 343(a) truthful labels (free-from, "may contain"); (3) 21 CFR § 117.135(c)(2)(i)/(ii) and
 -- (c)(3) cross-contact, labeling and sanitation controls; (4) 21 CFR § 101.4(a) ordinary
 -- ingredient names (coconut); (5) FDA Final Guidance Edition 5 (non-binding); (6) conservative
--- internal plant policy (Line_B major-allergen-free, strict dedicated line, zero-tolerance
--- free-from versus below-LOD history).
+-- internal plant policy (Line_B major-allergen-free as modeled schedule dedication, not
+-- validated physical segregation; strict dedicated line; zero-tolerance free-from versus
+-- below-LOD history; unresolved possible exposure carries "may contain").
+-- Precautionary labeling in three senses, kept apart: voluntary FDA PAL (Edition 5,
+-- D.11-D.15); the conservative internal labeling policy; and independent hazard assessment and
+-- 21 CFR § 117.135 preventive controls (not modeled). A "may contain" statement alone is not
+-- proof of adequate physical risk control. Actual allergen transfer, facility segregation,
+-- adulteration and statutory misbranding determinations lie outside the formal model.
 -- Trusted, not proved: swab limit of detection and swab-site selection; supplier allergen COA
 -- and master BOM fidelity, including protein derivatives, FDA Seafood List species names and
 -- 21 U.S.C. § 321(qq)(2)(A)-(B) highly refined oil / petition exemptions; adherence to validated
@@ -185,10 +191,13 @@ def b2NineBit : List ProductionRun := [
   ⟨4, "Line_A", 4, sku4, (skuDirect sku4), [], .none, [], 0⟩,
   ⟨5, "Line_A", 5, sku5, (skuDirect sku5), [], .none, [], 0⟩]
 
-/-- A 9-bit category mask accepts `[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]` at zero washes, but
-    the species-level engine rejects it: unmitigated walnut residue reaches the almond bar, a
-    cross-contact sanitation hazard under 21 CFR § 117.135(c)(2)(i)/(c)(3) (producing
-    undeclared walnut carry-over if shipped uncleaned, 21 U.S.C. § 343(a)/(w)). -/
+/-- Demonstrates that a nine-category allergen mask falsely accepts a zero-wash
+    walnut-to-almond transition (`[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]`) that the species-aware
+    model rejects because of unmitigated modeled walnut residue. This represents a potential
+    allergen cross-contact hazard relevant to 21 CFR §117.135(c)(2)(i) and (c)(3). Actual
+    allergen transfer, product adulteration, and statutory misbranding determinations remain
+    outside the formal model (FDA Final Guidance Edition 5, D.11, distinguishes unintended
+    cross-contact from ingredient declaration). -/
 theorem B2_nineBit_false_zero_wash_separation :
     checkNineBitLineFrom [] b2NineBit = true ∧ changeoverWashCount b2NineBit = 0 ∧
     evaluateSchedule b2NineBit = .indeterminate ∧

@@ -368,4 +368,74 @@ theorem empty_schedule_safe_but_uncovered :
     checkScheduleSafe [] = true ∧ checkCoversCatalog skus7 [] = false := by
   decide +kernel
 
+/-! ## P9-GATE3-R01: "may contain" scoped to unresolved possible exposure -/
+
+/-- A lot with no direct allergens whose supplier says it may contain sesame. -/
+def skuSesameCC : AllergenSKU := ⟨"SC", "plain_lot_sesame_cc", .declared [] [.sesame], [], []⟩
+
+def r01Src : ProductionRun := { run 0 0 skuSesameCC with palDeclared := [.sesame] }
+
+/-- Case A: unwashed equipment carry-over into a run that already contains sesame. The redundant
+    "may contain sesame" stays blocked; without it the run is compliant. -/
+theorem r01_caseA_carryover_overlap :
+    evaluateSchedule [r01Src, run 1 1 sku5] = .verified ∧
+    evaluateSchedule [r01Src, { run 1 1 sku5 with palDeclared := [.sesame] }] =
+      .indeterminate := by
+  decide +kernel
+
+/-- A lot that contains sesame and whose supplier also flags sesame cross-contact. -/
+def skuSesameBoth : AllergenSKU :=
+  ⟨"SB", "sesame_lot_sesame_cc", .declared [.sesame] [.sesame], [], []⟩
+
+/-- Case B: single-run overlap of direct and supplier cross-contact. -/
+theorem r01_caseB_single_run_overlap :
+    evaluateSchedule [run 0 0 skuSesameBoth] = .verified ∧
+    evaluateSchedule [{ run 0 0 skuSesameBoth with palDeclared := [.sesame] }] =
+      .indeterminate := by
+  decide +kernel
+
+/-- Case C: cross-line rework of the supplier-CC lot into the sesame trail bar. -/
+theorem r01_caseC_cross_line_rework_overlap :
+    evaluateSchedule [r01Src, run 1 0 sku5 .none [0] 1 "Line_C"] = .verified ∧
+    evaluateSchedule [r01Src, { run 1 0 sku5 .none [0] 1 "Line_C" with palDeclared := [.sesame] }] =
+      .indeterminate := by
+  decide +kernel
+
+/-- Non-overlap control: possible sesame on the equipment reaching a milk bar still needs
+    "may contain sesame", and a sesame-free claim stays blocked whatever the statement says. -/
+theorem r01_non_overlap_control :
+    evaluateSchedule [r01Src, run 1 1 skuPlain] = .indeterminate ∧
+    evaluateSchedule [r01Src, { run 1 1 skuPlain with palDeclared := [.sesame] }] = .verified ∧
+    evaluateSchedule [r01Src, run 1 1 sku1] = .indeterminate ∧
+    evaluateSchedule [r01Src, { run 1 1 sku1 with palDeclared := [.sesame] }] = .indeterminate ∧
+    evaluateSchedule [r01Src, { run 1 1 sku1 with palDeclared := [.sesame, .peanut] }] =
+      .indeterminate := by
+  decide +kernel
+
+def skuSesamePeanutCC : AllergenSKU :=
+  ⟨"SP", "plain_lot_sesame_peanut_cc", .declared [] [.sesame, .peanut], [], []⟩
+def skuMilkSesame : AllergenSKU := ⟨"MS", "milk_sesame_bar", .declared [.milk, .sesame] [], [], []⟩
+
+def r01MixedSrc : ProductionRun :=
+  { run 0 0 skuSesamePeanutCC with palDeclared := [.sesame, .peanut] }
+
+/-- Mixed overlap: sesame is already direct, peanut is unresolved. -/
+theorem r01_mixed_overlap :
+    evaluateSchedule [r01MixedSrc, run 1 1 skuMilkSesame] = .indeterminate ∧
+    evaluateSchedule [r01MixedSrc, { run 1 1 skuMilkSesame with palDeclared := [.peanut] }] =
+      .verified ∧
+    evaluateSchedule
+      [r01MixedSrc, { run 1 1 skuMilkSesame with palDeclared := [.sesame, .peanut] }] =
+      .indeterminate := by
+  decide +kernel
+
+/-- The canonical labeling for Case A's second run has an empty "may contain" statement and is
+    compliant. -/
+theorem r01_caseA_pal_witness :
+    let ctx := [r01Src, run 1 1 sku5]
+    let st := afterRun ctx emptyLineState r01Src
+    (palWitness ctx st (run 1 1 sku5)).palDeclared = [] ∧
+    checkRunCompliant ctx st (palWitness ctx st (run 1 1 sku5)) = true := by
+  decide +kernel
+
 end RobustFormulation.Phase9Gate3

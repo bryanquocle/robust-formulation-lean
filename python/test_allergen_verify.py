@@ -70,7 +70,7 @@ class Isolation(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("python -m unittest python/test_allergen_verify.py", ci)
         self.assertIn("grep -vE '^[^:]+:[0-9]+:[[:space:]]*--'", ci)
-        self.assertIn('"$count" -ne 1236', ci)
+        self.assertIn('"$count" -ne 1246', ci)
 
 
 class Hardening(unittest.TestCase):
@@ -596,6 +596,73 @@ class Gate3Engine(unittest.TestCase):
         self.assertTrue(av.check_covers_catalog(S, bm["b3opt"]))
         self.assertTrue(av.check_schedule_safe([]))
         self.assertFalse(av.check_covers_catalog(S, []))
+
+
+class Gate3R01ScopedPal(unittest.TestCase):
+    """P9-GATE3-R01: "may contain" is required only for unresolved possible exposure."""
+
+    def setUp(self):
+        self.sc = av.make_sku("SC", "plain_lot_sesame_cc", (), supplier_cc=("sesame",))
+        self.src = av.make_run(0, A, 0, self.sc, pal=("sesame",))
+        self.plain = av.make_sku("P", "plain_milk_bar", ("milk",))
+
+    def test_case_a_carryover_overlap(self):
+        E = av.evaluate_schedule
+        self.assertEqual(E([self.src, grun(1, 5)]), V)
+        self.assertEqual(E([self.src, grun(1, 5, pal=("sesame",))]), I)
+        self.assertEqual(E(iter([self.src, grun(1, 5)])), V)
+
+    def test_case_b_single_run_overlap(self):
+        both = av.make_sku("SB", "sesame_lot_sesame_cc", ("sesame",), supplier_cc=("sesame",))
+        self.assertEqual(av.evaluate_schedule([av.make_run(0, A, 0, both)]), V)
+        self.assertEqual(av.evaluate_schedule([av.make_run(0, A, 0, both, pal=("sesame",))]), I)
+        r = av.make_run(0, A, 0, both)
+        self.assertEqual(av.unresolved_supplier_cc([r], r), ())
+
+    def test_case_c_cross_line_rework_overlap(self):
+        child = av.make_run(1, "Line_C", 0, S[5], parents=(0,), rank=1)
+        self.assertEqual(av.evaluate_schedule([self.src, child]), V)
+        self.assertEqual(av.evaluate_schedule([self.src, replace(child, pal=("sesame",))]), I)
+
+    def test_non_overlap_control(self):
+        E = av.evaluate_schedule
+        self.assertEqual(E([self.src, av.make_run(1, A, 1, self.plain)]), I)
+        self.assertEqual(E([self.src, av.make_run(1, A, 1, self.plain, pal=("sesame",))]), V)
+        for pal in ((), ("sesame",), ("sesame", "peanut")):
+            self.assertEqual(E([self.src, grun(1, 1, pal=pal)]), I)
+        st = av.after_run([self.src], av.EMPTY_STATE, self.src)
+        r1 = av.make_run(1, A, 1, self.plain)
+        self.assertEqual(av.unresolved_possible_exposure([self.src, r1], st, r1), ("sesame",))
+
+    def test_mixed_overlap(self):
+        sp = av.make_sku("SP", "plain_lot_sesame_peanut_cc", (), supplier_cc=("sesame", "peanut"))
+        ms = av.make_sku("MS", "milk_sesame_bar", ("milk", "sesame"))
+        src = av.make_run(0, A, 0, sp, pal=("sesame", "peanut"))
+        E = av.evaluate_schedule
+        self.assertEqual(E([src, av.make_run(1, A, 1, ms)]), I)
+        self.assertEqual(E([src, av.make_run(1, A, 1, ms, pal=("peanut",))]), V)
+        self.assertEqual(E([src, av.make_run(1, A, 1, ms, pal=("sesame", "peanut"))]), I)
+
+    def test_canonical_labeling_never_deadlocks(self):
+        """Mirror of `runCompliant_pal_witness` on every benchmark run that is cross-contact safe."""
+        bm = av.benchmarks(S)
+        extra = {"r01a": (self.src, grun(1, 5)),
+                 "r01c": (self.src, av.make_run(1, "Line_C", 0, S[5], parents=(0,), rank=1))}
+        checked = 0
+        for key, runs in list(bm.items()) + list(extra.items()):
+            if key in ("K2", "K3"):
+                continue
+            for ln in {r.line for r in runs}:
+                st = av.EMPTY_STATE
+                for r in av.line_runs(runs, ln):
+                    st1 = av.step_cleaning(st, r.cleaning)
+                    if av.check_cross_contact_safe(runs, st1, r):
+                        w = replace(r, label=av.effective_direct(runs, r),
+                                    pal=av.unresolved_possible_exposure(runs, st1, r))
+                        self.assertTrue(av.check_run_compliant(runs, st1, w), (key, r.run_id))
+                        checked += 1
+                    st = av.after_run(runs, st1, r)
+        self.assertGreater(checked, 20)
 
 
 if __name__ == "__main__":

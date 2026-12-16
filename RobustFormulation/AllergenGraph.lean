@@ -31,8 +31,17 @@ Six legal and epistemic levels, kept separate (Gate 3):
 5. FDA Final Guidance, Edition 5 (Jan 2025), non-binding: the 12 recognized tree nuts, coconut
    excluded, and precautionary labeling as voluntary and no substitute for controls.
 6. Conservative internal plant policy, stricter than the law: `Line_B` is major-allergen-free
-   (`checkLineBAllergenFree`), a dedicated line has no below-LOD history
-   (`checkStrictDedicatedFree`), and free-from claims have zero tolerance for below-LOD history.
+   (`checkLineBAllergenFree`; modeled schedule dedication, not validated physical
+   segregation), a dedicated line has no below-LOD history (`checkStrictDedicatedFree`),
+   free-from claims have zero tolerance for below-LOD history, and unresolved possible exposure
+   carries a "may contain" statement (`unresolvedPossibleExposure ⊆ palDeclared`).
+
+Precautionary labeling is kept apart in three senses: voluntary FDA PAL (Edition 5,
+D.11–D.15; truthful, never a substitute for § 343(w) declaration or preventive controls); the
+conservative internal labeling policy above; and independent hazard assessment and 21 CFR
+§ 117.135 preventive controls, which are not modeled. A "may contain" statement alone is never
+proof of adequate physical risk control. Actual allergen transfer, physical facility
+segregation, adulteration and statutory misbranding determinations lie outside the model.
 
 Trusted, not proved (outside the kernel): the analytical swab LOD and swab-site selection;
 supplier allergen COA and master BOM fidelity, including protein derivatives (caseinate, whey,
@@ -548,20 +557,37 @@ theorem direct_sub_effective (runs : List ProductionRun) (r : ProductionRun) :
 
 /-! ## Per-run compliance (21 CFR § 117.135) and line simulation -/
 
-/-- Label consistency (21 U.S.C. § 343(a) truthfulness; P9-04): a free-from claim never
-    contradicts the "Contains" label or the precautionary "may contain" statement; a "may
-    contain" statement never names an allergen that is an actual (effective direct) ingredient
-    (FDA Edition 5, D.11–D.15); and supplier-declared possible cross-contact is disclosed by
-    precautionary labeling. -/
+/-- Supplier-declared possible cross-contact that is not already an effective direct
+    ingredient of the run (a direct allergen is declared under rule (ii), never as
+    "may contain"). -/
+def unresolvedSupplierCC (runs : List ProductionRun) (r : ProductionRun) : List Allergen :=
+  setDiff (effectiveSupplierCC runs r) (effectiveDirect runs r)
+
+/-- Possible exposure of a run (its supplier cross-contact plus possible cross-contact carried
+    on the equipment) that is not already an effective direct ingredient (P9-GATE3-R01). -/
+def unresolvedPossibleExposure (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) : List Allergen :=
+  setDiff (effectiveSupplierCC runs r ++ st.possibleCrossContactResidue) (effectiveDirect runs r)
+
+/-- Label consistency (P9-04, scoped by P9-GATE3-R01). Three things are kept apart:
+    (a) voluntary FDA precautionary allergen labeling (Edition 5, D.11–D.15, non-binding): a
+        "may contain" statement must be truthful (21 U.S.C. § 343(a)) and never replaces a
+        § 343(w) declaration, so it never names an effective direct ingredient, and a
+        free-from claim never contradicts the "Contains" label or the "may contain" statement;
+    (b) conservative internal plant labeling policy: unresolved supplier cross-contact (not
+        already a direct ingredient) is disclosed by "may contain";
+    (c) independent hazard assessment and 21 CFR § 117.135 preventive controls, which are not
+        modeled: a "may contain" statement alone is not proof of adequate physical risk
+        control. -/
 def LabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Prop :=
   DisjointSet r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) ∧
   DisjointSet r.palDeclared (effectiveDirect runs r) ∧
-  SubSet (effectiveSupplierCC runs r) r.palDeclared
+  SubSet (unresolvedSupplierCC runs r) r.palDeclared
 
 def checkLabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Bool :=
   checkDisjoint r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) &&
   checkDisjoint r.palDeclared (effectiveDirect runs r) &&
-  checkSubSet (effectiveSupplierCC runs r) r.palDeclared
+  checkSubSet (unresolvedSupplierCC runs r) r.palDeclared
 
 theorem checkLabelConsistent_iff (runs : List ProductionRun) (r : ProductionRun) :
     checkLabelConsistent runs r = true ↔ LabelConsistent runs r := by
@@ -602,8 +628,11 @@ theorem checkCrossContactSafe_iff (runs : List ProductionRun) (st : LineState)
         (21 CFR § 117.135(c)(2)(i)), independent of `palDeclared`;
     (iii) free-from claims are disjoint from effective direct, supplier cross-contact,
         unmitigated residue, possible cross-contact residue and below-LOD history;
-    (vi) possible cross-contact carried on the equipment is disclosed by "may contain"
-        labeling (P9-06; it is never promoted to a direct allergen);
+    (vi) unresolved possible exposure (supplier cross-contact and possible cross-contact carried
+        on the equipment, minus the run's own effective direct allergens) is disclosed by
+        "may contain" labeling, a conservative internal plant policy (P9-06, P9-GATE3-R01;
+        possible exposure is never promoted to a direct allergen, and the statement is not
+        proof of physical risk control);
     (vii) `LabelConsistent`. -/
 def RunCompliant (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : Prop :=
   effectiveUnknown runs r = false ∧ st.exposedUnknown = false ∧
@@ -612,7 +641,7 @@ def RunCompliant (runs : List ProductionRun) (st : LineState) (r : ProductionRun
   DisjointSet r.sku.freeFromClaims
     (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
       st.possibleCrossContactResidue ++ st.belowLODHistory) ∧
-  SubSet st.possibleCrossContactResidue r.palDeclared ∧
+  SubSet (unresolvedPossibleExposure runs st r) r.palDeclared ∧
   LabelConsistent runs r
 
 def checkRunCompliant (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : Bool :=
@@ -622,13 +651,70 @@ def checkRunCompliant (runs : List ProductionRun) (st : LineState) (r : Producti
   checkDisjoint r.sku.freeFromClaims
     (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
       st.possibleCrossContactResidue ++ st.belowLODHistory) &&
-  checkSubSet st.possibleCrossContactResidue r.palDeclared &&
+  checkSubSet (unresolvedPossibleExposure runs st r) r.palDeclared &&
   checkLabelConsistent runs r
 
 theorem checkRunCompliant_iff (runs : List ProductionRun) (st : LineState) (r : ProductionRun) :
     checkRunCompliant runs st r = true ↔ RunCompliant runs st r := by
   simp only [checkRunCompliant, RunCompliant, Bool.and_eq_true, Bool.not_eq_true',
     checkSubSet_iff, checkDisjoint_iff, checkLabelConsistent_iff, and_assoc]
+
+/-- The canonical labeling of a run: "Contains" exactly its effective direct allergens and
+    "may contain" exactly its unresolved possible exposure. -/
+def palWitness (runs : List ProductionRun) (st : LineState) (r : ProductionRun) :
+    ProductionRun :=
+  { r with declaredLabel := effectiveDirect runs r,
+           palDeclared := unresolvedPossibleExposure runs st r }
+
+/-- Non-deadlock (P9-GATE3-R01): whenever a run is cross-contact safe, labeling it with exactly
+    its effective direct allergens and a "may contain" statement for exactly its unresolved
+    possible exposure makes it compliant. So the labeling rules never contradict each other. -/
+theorem runCompliant_pal_witness (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (h : CrossContactSafe runs st r) :
+    RunCompliant runs st (palWitness runs st r) := by
+  have hd : effectiveDirect runs (palWitness runs st r) = effectiveDirect runs r := by
+    unfold palWitness effectiveDirect closure; rfl
+  have hs : effectiveSupplierCC runs (palWitness runs st r) = effectiveSupplierCC runs r := by
+    unfold palWitness effectiveSupplierCC closure; rfl
+  have hu : effectiveUnknown runs (palWitness runs st r) = effectiveUnknown runs r := by
+    unfold palWitness effectiveUnknown closure; rfl
+  obtain ⟨hu0, hx, hres, hdis⟩ := h
+  unfold RunCompliant LabelConsistent unresolvedSupplierCC
+  rw [hd, hs, hu]
+  unfold palWitness
+  unfold unresolvedPossibleExposure
+  refine ⟨hu0, hx, fun _ h => h, hres, hdis, fun _ h => h, ?_, ?_, ?_⟩
+  · intro a hf hm
+    rcases List.mem_append.1 hm with h1 | h1
+    · exact hdis a hf (by simp [h1])
+    · rw [mem_setDiff_iff, List.mem_append] at h1
+      rcases h1.1 with h2 | h2
+      · exact hdis a hf (by simp [h2])
+      · exact hdis a hf (by simp [h2])
+  · intro a hp he
+    exact (mem_setDiff_iff.1 hp).2 he
+  · intro a ha
+    rw [mem_setDiff_iff] at ha ⊢
+    exact ⟨List.mem_append_left _ ha.1, ha.2⟩
+
+/-- Labeling is always satisfiable for a cross-contact-safe run. -/
+theorem runCompliant_satisfiable (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (h : CrossContactSafe runs st r) :
+    ∃ lbl pal : List Allergen,
+      RunCompliant runs st { r with declaredLabel := lbl, palDeclared := pal } :=
+  ⟨_, _, runCompliant_pal_witness runs st r h⟩
+
+theorem labelConsistent_satisfiable (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (h : CrossContactSafe runs st r) :
+    LabelConsistent runs (palWitness runs st r) :=
+  (runCompliant_pal_witness runs st r h).2.2.2.2.2.2
+
+/-- Decidable form of the non-deadlock witness. -/
+theorem checkRunCompliant_pal_witness (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (h : checkCrossContactSafe runs st r = true) :
+    checkRunCompliant runs st (palWitness runs st r) = true :=
+  (checkRunCompliant_iff _ _ _).2
+    (runCompliant_pal_witness runs st r ((checkCrossContactSafe_iff _ _ _).1 h))
 
 /-- A compliant run is cross-contact safe. -/
 theorem checkRunCompliant_crossContactSafe {runs : List ProductionRun} {st : LineState}
@@ -1550,9 +1636,11 @@ def checkDesignatedInputs (runs : List ProductionRun) : Bool :=
   checkDesignatedLines runs && checkAllergenNamesTrimmedDistinct runs &&
   checkNoUnknownProfiles runs && checkScheduleInputsValid runs
 
-/-- Internal plant policy (P9-05, stricter than 21 CFR § 117.135): `Line_B` is the dedicated
-    major-allergen-free line, so no run on it has effective direct or supplier cross-contact
-    allergens. -/
+/-- Conservative internal plant policy (P9-05, stricter than 21 CFR § 117.135): `Line_B` is
+    the dedicated major-allergen-free line, so no run on it has effective direct or supplier
+    cross-contact allergens, whether or not the run is marked `.dedicatedLine`. This is modeled
+    schedule dedication only; independently validated physical facility segregation (separate
+    equipment, air handling, traffic and utensils) is a trusted premise outside the model. -/
 def checkLineBAllergenFree (runs : List ProductionRun) : Bool :=
   runs.all fun r => !(r.line == "Line_B") ||
     (effectiveDirect runs r == [] && effectiveSupplierCC runs r == [])
