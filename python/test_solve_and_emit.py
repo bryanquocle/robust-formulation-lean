@@ -503,7 +503,7 @@ class Phase5Ingestion(unittest.TestCase):
         self.assertTrue(se.check_plant_batch(lim, ings, se.BATCH_5B1))
         self.assertTrue(se.check_plant_batch(tl, ings, se.BATCH_5B2))
         self.assertFalse(se.check_plant_batch(tl, ings, se.BATCH_5B1))
-        self.assertFalse(se.check_plant_batch(lim, ings, se.BATCH_5B1 + [Fraction(0)]))
+        self.assertFalse(se.check_plant_batch(lim, ings, list(se.BATCH_5B1) + [Fraction(0)]))
         self.assertFalse(se.check_plant_batch(lim, ings, se.BATCH_5B1[:-1]))
         self.assertEqual(sum(se.BATCH_5B1), 100)
         self.assertEqual(sum(se.BATCH_5B2), 100)
@@ -596,11 +596,11 @@ class Phase5Gate3(unittest.TestCase):
             "batch=1": lambda: se.check_plant_batch(L, I, self.risky, batch=1),
             "negated taus": lambda: se.check_plant_batch(L, I, self.risky, [-t for t in T]),
             "slurry [-1]*6": lambda: se.check_plant_batch(L, I, self.slurry, [-1] * 6),
-            "duplicate clash": lambda: se.check_plant_batch(L, I + [self.dup], se.BATCH_5B1 + [0], T + [0]),
+            "duplicate clash": lambda: se.check_plant_batch(L, I + [self.dup], list(se.BATCH_5B1) + [0], list(T) + [0]),
             "negative band": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, band=Fraction(-1)),
             "invalid lim": lambda: se.check_plant_batch(bad_lim, I, se.BATCH_5B1),
             "short taus": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, []),
-            "long taus": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, T + [999]),
+            "long taus": lambda: se.check_plant_batch(L, I, se.BATCH_5B1, list(T) + [999]),
         }
         for name, fn in cases.items():
             self.assertFalse(fn(), name)
@@ -614,14 +614,14 @@ class Phase5Gate3(unittest.TestCase):
                                       (T, B, bad_lim, I), (T + [0], B, L, I + [self.dup])):
             with self.assertRaises(ValueError):
                 se.build_scale_slab_lp(lim, ings, taus, band)
-            masses = se.BATCH_5B1 + [0] * (len(ings) - len(I))
+            masses = list(se.BATCH_5B1) + [0] * (len(ings) - len(I))
             with self.assertRaises(ValueError):
                 se.plant_batch_failures(lim, ings, masses, taus, band)
 
     def test_p501_consistent_split_allowed(self):
         twin = se.SlabIngredient(self.I[0].ing, self.I[0].residual)
         self.assertTrue(se.slab_duplicates_consistent(self.I + [twin]))
-        self.assertTrue(se.check_plant_batch(self.L, self.I + [twin], se.BATCH_5B1 + [0], self.T + [0]))
+        self.assertTrue(se.check_plant_batch(self.L, self.I + [twin], list(se.BATCH_5B1) + [0], list(self.T) + [0]))
 
     def test_p504_exact_nominal_closure(self):
         se.validate_p5_csv(P5_CSV)
@@ -720,7 +720,7 @@ class Phase6Ingestion(unittest.TestCase):
             "negative batch": lambda: se.check_dairy_batch(L, S, B, batch=-10000),
             "negative masses": lambda: se.check_dairy_batch(L, S, [-m for m in B]),
             "short taus": lambda: se.check_dairy_batch(L, S, B, []),
-            "long taus": lambda: se.check_dairy_batch(L, S, B, T + [0]),
+            "long taus": lambda: se.check_dairy_batch(L, S, B, list(T) + [0]),
             "short masses": lambda: se.check_dairy_batch(L, S, B[:-1]),
             "long masses": lambda: se.check_dairy_batch(L, S, B + [0, 0]),
             "off grid designated": lambda: se.check_designated_dairy_batch(L, S, off),
@@ -728,7 +728,7 @@ class Phase6Ingestion(unittest.TestCase):
                 L, S, [m / 10 for m in B], batch=1000),
             "swapped designated": lambda: se.check_designated_dairy_batch(
                 L, S, B, [T[2], T[3], T[0], T[1], T[4]]),
-            "clash": lambda: se.check_dairy_batch(L, S + [replace(S[0], cost=0)], B + [0], T + [0]),
+            "clash": lambda: se.check_dairy_batch(L, S + [replace(S[0], cost=0)], B + [0], list(T) + [0]),
         }
         for name, fn in rejects.items():
             self.assertFalse(fn(), name)
@@ -1139,13 +1139,13 @@ class Phase7Ingestion(unittest.TestCase):
                 L, S[:6] + [replace(S[6], name="rolled_oats ")], B),
             "alias frozen": lambda: se.check_frozen_cpg_batch_sheet(S + [pad], B + [0]),
             "clash generic": lambda: se.check_cpg_batch(L, S + [replace(pad, cost=Fraction(1, 10))],
-                                                        B + [0], T + [Fraction(1, 1000)]),
+                                                        B + [0], list(T) + [Fraction(1, 1000)]),
         }
         for name, fn in rejects.items():
             self.assertFalse(fn(), name)
         self.assertEqual(sum(off), 500)
         self.assertTrue(se.check_cpg_batch(replace(L, min_grain=Fraction(39, 100)), S, B))
-        self.assertTrue(se.cpg_batch_inputs_valid(L, S + [pad], B + [0], T + [Fraction(1, 1000)], 500))
+        self.assertTrue(se.cpg_batch_inputs_valid(L, S + [pad], B + [0], list(T) + [Fraction(1, 1000)], 500))
 
     def test_preflight_raises(self):
         L, S, T, B = self.L, self.S, self.T, self.B
@@ -2803,6 +2803,116 @@ class WRG02OptionACustomEmit(unittest.TestCase):
                     f"    checkFrozen{sheet} {canon_sheet} = true := by decide +kernel\n"))
         for code, out in lean_check_many(texts):
             self.assertEqual(code, 0, out[-3000:])
+
+
+class WR03MaterializeOnce(unittest.TestCase):
+    """WR-03 + WR-G03: list, tuple, iterator and generator inputs give identical answers in
+    every Phase 5-7 validator, row diagnostic, designated and frozen check."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.I5 = se.load_slab_ingredients(P5_CSV)
+        cls.S6 = se.load_dairy_streams(DATA / "dairy_streams.csv")
+        cls.I7 = se.load_cpg_ingredients(DATA / "cpg_bar_ingredients.csv")
+
+    def agree(self, f, *seqs, expect=None):
+        makers = (list, tuple, lambda xs: iter(list(xs)), lambda xs: (x for x in list(xs)))
+        results = []
+        for mk in makers:
+            try:
+                results.append(("ok", f(*[mk(s) for s in seqs])))
+            except ValueError:
+                results.append(("ValueError", None))
+        self.assertEqual(len(set(map(repr, results))), 1, results)
+        if expect is not None:
+            self.assertEqual(results[0], ("ok", expect))
+        return results[0]
+
+    def test_phase5(self):
+        L, I, T = se.DEFAULT_LIMITS, self.I5, se.DEFAULT_TAUS
+        risky = [Fraction("40.8"), Fraction("32.7"), *se.BATCH_5B1[2:]]
+        self.agree(lambda i, m: se.plant_batch_failures(L, i, m), I, risky, expect=[8, 15])
+        self.agree(lambda i, m: se.check_plant_batch(L, i, m), I, risky, expect=False)
+        self.agree(lambda i, m: se.check_plant_batch(L, i, m), I, se.BATCH_5B1, expect=True)
+        self.agree(lambda i, m, t: se.check_plant_batch(L, i, m, t), I, se.BATCH_5B1, T, expect=True)
+        self.agree(lambda i, m, t: se.plant_inputs_valid(L, i, m, t, se.DEFAULT_BAND,
+                                                         se.DEFAULT_BATCH_KG),
+                   I, se.BATCH_5B1, T, expect=True)
+
+    def test_phase6(self):
+        L, S, T = se.DEFAULT_DAIRY_LIMITS, self.S6, se.DEFAULT_DAIRY_TAUS
+        bad = [Fraction(10000), 0, 0, 0, 0]
+        self.agree(lambda s, m: se.dairy_batch_failures(L, s, m), S, bad, expect=[6])
+        self.agree(lambda s, m: se.dairy_batch_failures(L, s, m), S, se.SILO_SHEET, expect=[])
+        for fn in (se.check_dairy_batch, se.check_designated_dairy_batch):
+            self.agree(lambda s, m: fn(L, s, m), S, se.SILO_SHEET, expect=True)
+            self.agree(lambda s, m: fn(L, s, m), S, bad, expect=False)
+            self.agree(lambda s, m, t: fn(L, s, m, t), S, se.SILO_SHEET, T, expect=True)
+        self.agree(se.check_frozen_dairy_silo_sheet, S, se.SILO_SHEET, expect=True)
+        self.agree(se.check_frozen_dairy_silo_sheet, S, bad, expect=False)
+        self.agree(lambda s, m, t: se.dairy_batch_inputs_valid(L, s, m, t, se.DEFAULT_DAIRY_BATCH),
+                   S, se.SILO_SHEET, T, expect=True)
+
+    def test_phase7(self):
+        L, I, T = se.DEFAULT_CPG_LIMITS, self.I7, se.DEFAULT_CPG_TAUS
+        bad = [Fraction(500), 0, 0, 0, 0, 0, 0]
+        good = se.CPG_BATCH_SHEET
+        self.agree(lambda i, m: se.cpg_batch_failures(L, i, m), I, bad,
+                   expect=[4, 5, 6, 7, 9, 10, 11, 13, 14])
+        self.agree(lambda i, m: se.cpg_batch_failures(L, i, m), I, good, expect=[])
+        for fn in (se.check_cpg_batch, se.check_designated_cpg_batch):
+            self.agree(lambda i, m: fn(L, i, m), I, good, expect=True)
+            self.agree(lambda i, m: fn(L, i, m), I, bad, expect=False)
+            self.agree(lambda i, m, t: fn(L, i, m, t), I, good, T, expect=True)
+        self.agree(se.check_frozen_cpg_batch_sheet, I, good, expect=True)
+        self.agree(se.check_frozen_cpg_batch_sheet, I, bad, expect=False)
+        self.agree(lambda i, m, t: se.cpg_batch_inputs_valid(L, i, m, t, se.DEFAULT_CPG_BATCH),
+                   I, good, T, expect=True)
+
+    def test_non_sequences_rejected(self):
+        for bad in (None, "40.9", b"x", {"a": 1}, 7):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    se.check_plant_batch(se.DEFAULT_LIMITS, self.I5, bad)
+                with self.assertRaises(ValueError):
+                    se.dairy_batch_failures(se.DEFAULT_DAIRY_LIMITS, self.S6, bad)
+                with self.assertRaises(ValueError):
+                    se.check_frozen_cpg_batch_sheet(self.I7, bad)
+
+
+class WR13ImmutableConstants(unittest.TestCase):
+    def test_no_mutable_uppercase_globals(self):
+        import allergen_verify as av
+        for mod in (se, av):
+            bad = [n for n in dir(mod) if n.isupper()
+                   and isinstance(getattr(mod, n), (list, set, dict, bytearray))]
+            self.assertEqual(bad, [], mod.__name__)
+
+    def test_constants_reject_mutation(self):
+        with self.assertRaises(TypeError):
+            se.DEFAULT_TAUS[0] = Fraction(0)
+        with self.assertRaises(AttributeError):
+            se.BATCH_5B1.append(Fraction(0))
+        with self.assertRaises(TypeError):
+            se.BATCH_5B2[0] = Fraction(0)
+        with self.assertRaises(TypeError):
+            se.REQUIRED_HEADERS[0] = "x"
+        with self.assertRaises(AttributeError):
+            se.VALID_ROLES.add("x")
+        with self.assertRaises(AttributeError):
+            se.VALID_PROTEIN_GROUPS.add("x")
+        with self.assertRaises(TypeError):
+            se.LEAN_ROLE["x"] = "y"
+        with self.assertRaises(TypeError):
+            se.CASE_C_PROTEIN_MIN["beef_80_20"] = Fraction(0)
+
+    def test_explicit_taus_separate_from_default(self):
+        I = se.load_slab_ingredients(P5_CSV)
+        shifted = [Fraction(204, 5), Fraction(163, 5), Fraction(109, 5), Fraction(17, 10),
+                   Fraction(8, 5), Fraction(3, 2)]
+        self.assertFalse(se.check_plant_batch(se.DEFAULT_LIMITS, I, shifted))
+        self.assertTrue(se.check_plant_batch(se.DEFAULT_LIMITS, I, shifted, [0] * 6))
+        self.assertFalse(se.check_plant_batch(se.DEFAULT_LIMITS, I, shifted))
 
 
 class WR02ExactLpMirror(unittest.TestCase):

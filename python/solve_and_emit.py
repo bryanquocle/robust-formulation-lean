@@ -26,8 +26,22 @@ from types import MappingProxyType
 import unicodedata
 
 COMPONENTIAL_FIELDS = ("fat", "moisture", "protein", "salt")
-VALID_ROLES = {"skeletal_meat", "poultry_meat", "water_ice", "binder_spi", "salt", "seasoning"}
-VALID_PROTEIN_GROUPS = {"group1", "group2", "none"}
+VALID_ROLES = frozenset({"skeletal_meat", "poultry_meat", "water_ice", "binder_spi", "salt",
+                         "seasoning"})
+VALID_PROTEIN_GROUPS = frozenset({"group1", "group2", "none"})
+
+
+def _seq(v, label: str = "sequence") -> tuple:
+    """Materialize a sequence argument exactly once (WR-03 + WR-G03, as `_bio_seq` in Phase 8):
+    lists, tuples, generators and single-use iterators all become the same tuple, so no entry
+    point re-reads a consumed iterator. `None`, `str`, `bytes`, `bytearray`, mappings and
+    non-iterables raise `ValueError`."""
+    if v is None or isinstance(v, (str, bytes, bytearray, dict, MappingProxyType)):
+        raise ValueError(f"{label} must be a sequence, not {type(v).__name__}")
+    try:
+        return tuple(v)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be iterable, not {type(v).__name__}") from exc
 
 
 def role_group_valid(role: str, pgroup: str, protein_free: bool) -> bool:
@@ -57,7 +71,7 @@ def parse_decimal(raw: str | None) -> Decimal:
     return value
 
 
-REQUIRED_HEADERS = (
+REQUIRED_HEADERS = tuple(
     ["ingredient", "role", "protein_group"]
     + [f"{f}_{k}" for f in COMPONENTIAL_FIELDS for k in ("nom", "min", "max")]
     + ["cost_per_kg"]
@@ -155,14 +169,14 @@ def validate_csv(csv_path: Path) -> list[dict[str, str]]:
 # Exact mirror of the Lean model (Types.lean, BoxRobust.lean, RobustLP.lean)
 # ---------------------------------------------------------------------------
 
-LEAN_ROLE = {
+LEAN_ROLE = MappingProxyType({
     "skeletal_meat": "skeletalMeat",
     "poultry_meat": "poultryMeat",
     "water_ice": "waterIce",
     "binder_spi": "binderSPI",
     "salt": "salt",
     "seasoning": "seasoning",
-}
+})
 
 
 @dataclass(frozen=True)
@@ -807,7 +821,7 @@ def lean_cert(c: Certificate) -> str:
 
 
 #: Case C declared input: meat protein COA lower bounds (independent box, P3-02/P3-04).
-CASE_C_PROTEIN_MIN = {"beef_80_20": Fraction(8, 100), "pork_50_50": Fraction(5, 100)}
+CASE_C_PROTEIN_MIN = MappingProxyType({"beef_80_20": Fraction(8, 100), "pork_50_50": Fraction(5, 100)})
 
 #: Case D declared recipe: beef, pork, water, SPI, salt, seasoning (meatless slurry, P3-04).
 CASE_D_RECIPE = (Fraction(0), Fraction(0), Fraction(768, 1000), Fraction(20, 100),
@@ -1575,7 +1589,7 @@ class Margins:
 
 DEFAULT_MARGINS = Margins(Fraction(25, 10000), Fraction(25, 10000), Fraction(25, 10000),
                           Fraction(0), Fraction(0), Fraction(5, 1000), Fraction(5, 1000))
-DEFAULT_TAUS = [Fraction(5, 10000)] * 3 + [Fraction(1, 10000)] * 3
+DEFAULT_TAUS = (Fraction(5, 10000),) * 3 + (Fraction(1, 10000),) * 3
 DEFAULT_BAND = Fraction(5, 10000)
 DEFAULT_BATCH_KG = Fraction(100)
 
@@ -1658,6 +1672,7 @@ def lower_term(d, lo, hi):
 
 def plant_inputs_valid(lim: Limits, ings: list[SlabIngredient], masses, taus, band, batch) -> bool:
     """Lean `checkPlantInputsValid` plus the `0 < sum(M - B tau)` guard of `checkPlantBatch`."""
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     if len(masses) != len(ings) or len(taus) != len(ings):
         return False
     masses = [Fraction(m) for m in masses]
@@ -1673,6 +1688,7 @@ def plant_batch_failures(lim: Limits, ings: list[SlabIngredient], masses, taus=N
     """Mirror of Lean `checkPlantRows`: shifted rows whose worst weighing breaks the row.
     Raises `ValueError` on malformed inputs (P5-01)."""
     taus = DEFAULT_TAUS if taus is None else taus
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     if not plant_inputs_valid(lim, ings, masses, taus, band, batch):
         raise ValueError("malformed plant batch inputs (see checkPlantInputsValid)")
     masses = [Fraction(m) for m in masses]
@@ -1694,6 +1710,7 @@ def check_plant_batch(lim: Limits, ings: list[SlabIngredient], masses, taus=None
     """Mirror of Lean `checkPlantBatch` (validity, exact target seasoning, positive minimum
     total, every shifted row at the worst weighing)."""
     taus = DEFAULT_TAUS if taus is None else taus
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     if not plant_inputs_valid(lim, ings, masses, taus, band, batch):
         return False
     masses = [Fraction(m) for m in masses]
@@ -1707,8 +1724,8 @@ def check_plant_batch(lim: Limits, ings: list[SlabIngredient], masses, taus=None
 #: Phase 5 Case C5: beef moisture max widened with the Case C protein drop (SPEC.md §8.4).
 CASE_C5_BEEF_MOISTURE_MAX = Fraction(72, 100)
 #: Phase 5 0.1 kg plant batch sheets (SPEC.md §8.4), kg per 100 kg batch.
-BATCH_5B1 = [Fraction(v) for v in ("40.9", "32.6", "21.7", "1.7", "1.6", "1.5")]
-BATCH_5B2 = [Fraction(v) for v in ("43.8", "30.7", "20.7", "1.7", "1.6", "1.5")]
+BATCH_5B1 = tuple(Fraction(v) for v in ("40.9", "32.6", "21.7", "1.7", "1.6", "1.5"))
+BATCH_5B2 = tuple(Fraction(v) for v in ("43.8", "30.7", "20.7", "1.7", "1.6", "1.5"))
 
 
 def lean_slab(si: SlabIngredient) -> str:
@@ -2297,7 +2314,8 @@ def build_dairy_scale_lp(lim: DairyLimits, ss: list[DairyStream], taus) -> LP:
 def dairy_batch_inputs_valid(lim: DairyLimits, ss: list[DairyStream], masses, taus, batch) -> bool:
     """Lean `checkDairyBatchInputsValid` plus the `0 < sum(M - B tau)` guard of `checkDairyBatch`.
     Copies its inputs; caller lists and tuples are never mutated."""
-    ss, masses, taus = list(ss), [Fraction(m) for m in masses], [Fraction(t) for t in taus]
+    ss, masses, taus = _seq(ss, "streams"), _seq(masses, "masses"), _seq(taus, "taus")
+    masses, taus = [Fraction(m) for m in masses], [Fraction(t) for t in taus]
     if len(masses) != len(ss) or len(taus) != len(ss):
         return False
     return (dairy_limits_valid(lim) and all(dairy_line_valid(s) for s in ss)
@@ -2310,6 +2328,7 @@ def dairy_batch_failures(lim: DairyLimits, ss: list[DairyStream], masses, taus=N
                          batch=DEFAULT_DAIRY_BATCH) -> list[int]:
     """Mirror of Lean `checkDairyBatchRows`. Raises ValueError on malformed inputs."""
     taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    ss, masses, taus = _seq(ss, "streams"), _seq(masses, "masses"), _seq(taus, "taus")
     if not dairy_batch_inputs_valid(lim, ss, masses, taus, batch):
         raise ValueError("malformed dairy batch inputs (see checkDairyBatchInputsValid)")
     ss = list(ss)
@@ -2325,6 +2344,7 @@ def check_dairy_batch(lim: DairyLimits, ss: list[DairyStream], masses, taus=None
                       batch=DEFAULT_DAIRY_BATCH) -> bool:
     """Mirror of Lean `checkDairyBatch`."""
     taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    ss, masses, taus = _seq(ss, "streams"), _seq(masses, "masses"), _seq(taus, "taus")
     if not dairy_batch_inputs_valid(lim, ss, masses, taus, batch):
         return False
     return not dairy_batch_failures(lim, ss, masses, taus, batch)
@@ -2342,6 +2362,7 @@ def check_designated_dairy_batch(lim: DairyLimits, ss: list[DairyStream], masses
     10,000 kg with `DEFAULT_DAIRY_TAUS`, canonical role order, distinct non-blank trimmed names,
     1 kg grid, closed NFDM chute (`masses[4] == 0`), and `check_dairy_batch`."""
     taus = DEFAULT_DAIRY_TAUS if taus is None else taus
+    ss, masses, taus = _seq(ss, "streams"), _seq(masses, "masses"), _seq(taus, "taus")
     ss, masses, taus = list(ss), [Fraction(m) for m in masses], tuple(Fraction(t) for t in taus)
     return (lim == DEFAULT_DAIRY_LIMITS and Fraction(batch) == DEFAULT_DAIRY_BATCH
             and taus == DEFAULT_DAIRY_TAUS
@@ -2355,6 +2376,7 @@ def check_designated_dairy_batch(lim: DairyLimits, ss: list[DairyStream], masses
 def check_frozen_dairy_silo_sheet(ss, masses) -> bool:
     """Mirror of Lean `checkFrozenDairySiloSheet` (P6-01 Tier 3): the streams must be exactly the
     frozen benchmark `FROZEN_DAIRY_STREAMS` (Lean `streams5`), then the designated check."""
+    ss, masses = _seq(ss, "streams"), _seq(masses, "masses")
     return (tuple(ss) == FROZEN_DAIRY_STREAMS and len(masses) == 5
             and check_designated_dairy_batch(DEFAULT_DAIRY_LIMITS, ss, masses))
 
@@ -3303,7 +3325,8 @@ def build_cpg_scale_lp(lim: CpgLimits, ings, taus) -> LP:
 def cpg_batch_inputs_valid(lim: CpgLimits, ings, masses, taus, batch) -> bool:
     """Lean `checkCpgBatchInputsValid` plus the `0 < sum(M - B tau)` guard of `checkCpgBatch`.
     Copies its inputs; caller lists and tuples are never mutated."""
-    ings, masses, taus = list(ings), [Fraction(m) for m in masses], [Fraction(t) for t in taus]
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
+    masses, taus = [Fraction(m) for m in masses], [Fraction(t) for t in taus]
     if len(masses) != len(ings) or len(taus) != len(ings):
         return False
     return (cpg_limits_valid(lim) and all(cpg_line_valid(s) for s in ings)
@@ -3315,6 +3338,7 @@ def cpg_batch_inputs_valid(lim: CpgLimits, ings, masses, taus, batch) -> bool:
 def cpg_batch_failures(lim: CpgLimits, ings, masses, taus=None, batch=DEFAULT_CPG_BATCH) -> list[int]:
     """Mirror of Lean `checkCpgBatchRows`. Raises ValueError on malformed inputs."""
     taus = DEFAULT_CPG_TAUS if taus is None else taus
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     if not cpg_batch_inputs_valid(lim, ings, masses, taus, batch):
         raise ValueError("malformed CPG batch inputs (see checkCpgBatchInputsValid)")
     ings = list(ings)
@@ -3329,6 +3353,7 @@ def cpg_batch_failures(lim: CpgLimits, ings, masses, taus=None, batch=DEFAULT_CP
 def check_cpg_batch(lim: CpgLimits, ings, masses, taus=None, batch=DEFAULT_CPG_BATCH) -> bool:
     """Mirror of Lean `checkCpgBatch` (Tier 1, generic)."""
     taus = DEFAULT_CPG_TAUS if taus is None else taus
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     if not cpg_batch_inputs_valid(lim, ings, masses, taus, batch):
         return False
     return not cpg_batch_failures(lim, ings, masses, taus, batch)
@@ -3346,6 +3371,7 @@ def check_designated_cpg_batch(lim: CpgLimits, ings, masses, taus=None,
     `DEFAULT_CPG_TAUS`, canonical role order, distinct non-blank trimmed names, 0.1 kg grid,
     and `check_cpg_batch`."""
     taus = DEFAULT_CPG_TAUS if taus is None else taus
+    ings, masses, taus = _seq(ings, "ings"), _seq(masses, "masses"), _seq(taus, "taus")
     ings, masses, taus = list(ings), [Fraction(m) for m in masses], tuple(Fraction(t) for t in taus)
     return (lim == DEFAULT_CPG_LIMITS and Fraction(batch) == DEFAULT_CPG_BATCH
             and taus == DEFAULT_CPG_TAUS
@@ -3358,6 +3384,7 @@ def check_designated_cpg_batch(lim: CpgLimits, ings, masses, taus=None,
 def check_frozen_cpg_batch_sheet(ings, masses) -> bool:
     """Mirror of Lean `checkFrozenCpgBatchSheet` (Tier 3): the ingredients must be exactly the
     frozen benchmark `FROZEN_CPG_INGREDIENTS` (Lean `bars7`), then the designated check."""
+    ings, masses = _seq(ings, "ings"), _seq(masses, "masses")
     return (tuple(ings) == FROZEN_CPG_INGREDIENTS and len(masses) == 7
             and check_designated_cpg_batch(DEFAULT_CPG_LIMITS, ings, masses))
 
