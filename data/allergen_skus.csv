@@ -1,0 +1,8 @@
+sku_id,sku_name,direct_allergens,supplier_cc,non_major_ingredients,free_from_claims,notes
+SKU0,oat_coconut_bar,,,rolled_oats;shredded_coconut;date_paste,tree_nut;peanut;sesame,"FDA Edition 5 (Jan 2025): coconut removed from major tree nuts; declared under 21 CFR 101.4"
+SKU1,milk_whey_bar,milk,,rolled_oats;honey,tree_nut;peanut;sesame,"Dairy whey protein bar (no nuts)"
+SKU2,almond_whey_bar,milk;tree_nut:almond,,rolled_oats;inulin,peanut;sesame,"Almond-butter whey bar (Phase 7 CPG bar profile)"
+SKU3,walnut_whey_bar,milk;tree_nut:walnut,,rolled_oats;maple_syrup,peanut;sesame,"Walnut-whey bar; incomparable with almond under 21 U.S.C. 343(w)"
+SKU4,peanut_almond_whey_bar,milk;tree_nut:almond;peanut,,rolled_oats;cocoa,sesame,"Superset of SKU2 adding peanut"
+SKU5,sesame_trail_bar,milk;tree_nut:almond;peanut;soybean;sesame,,rolled_oats;honey,,"Full-allergen trail bar including FASTER Act sesame"
+SKU6,egg_wheat_milk_bar,milk;egg;wheat,,cane_sugar;vanilla,tree_nut;peanut;sesame,"Baked milk-egg-wheat bar; forms size-3 antichain with SKU2 and SKU3"

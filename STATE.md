@@ -1,17 +1,14 @@
 # State
 
-- **Phase**: **`v0.8.1` public on GitHub & Zenodo (2026-12-15); Phases 1–8.1 closed; ready to scope Phase 9**
-- **Baseline / Remote**: `origin` = `https://github.com/bryanquocle/robust-formulation-lean` (public, Apache-2.0); `main` at `52104de` (post-tag commits `6077ffc`, `a676437`, `52104de`; annotated tag `v0.8.1` at `ac1ff24`).
-- **Zenodo**: Concept DOI `10.5281/zenodo.25260307`; `v0.8.1` Version DOI `10.5281/zenodo.25260308` (`https://zenodo.org/records/25260308`); deposited via API (future releases are NOT auto-archived and require scripted new-version upload on the concept record).
-- **CI & Verification**:
-  - GitHub Actions (`Verify Lean 4 Proofs & Python Certificates`) green on `main` (run `49676762028`): `lake build` `62` jobs, `AxiomAudit` `1,059` theorems (standard axioms only), attacks `0/1(7)/0/0/0`, Python `3.11` `172/172` OK with `7/7` byte-identical witnesses; all `58` benchmarks preserved.
-  - Note: CI on tag `v0.8.1` (`ac1ff24`) fails only on the pre-`6077ffc` comment grep; tag kept intact.
-- **Future-Release Rules**:
-  1. Treat `v0.8.1` (`ac1ff24`) + `52104de` as baseline for the next phase.
-  2. Bump version in `.zenodo.json` and `CITATION.cff` on any release, and include `doi: 10.5281/zenodo.25260307` in `CITATION.cff`.
-  3. Keep the CI comment-skipping banned-construct grep; never place banned tokens (`sorry`, `admit`, `native_decide`, `ofReduceBool`) in non-comment text.
+- **Phase**: **`v0.8.1` public (GitHub/Zenodo); Phase 9 (`Option 9B — AllergenGraph`) SPEC §13 frozen; awaiting Claude implementation**
+- **Baseline / Remote**: `origin` = `https://github.com/bryanquocle/robust-formulation-lean` (public, Apache-2.0); `v0.8.1` (`ac1ff24`, Zenodo `10.5281/zenodo.25260307` / `25260308`) + `26cb180`
+- **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (Python `3.9.7`, SciPy `1.7.1`; `allergen_verify.py` stdlib-only)
+- **Frozen Phase 9 Spec & Dataset**:
+  - `SPEC.md §13`, `data/allergen_skus.csv` (`7` SKUs), `audits/phase-9/Phase9-Spec-and-Handoff.md`.
+  - Pure discrete module `AllergenGraph.lean` (zero imports from `RobustFormulation`), 2-level FDA Edition 5 taxonomy (12 tree nuts, coconut excluded), DAG rework closure, `21 CFR 117.135` separation, Dilworth antichain wash lower bound, `7` benchmarks (`B1–B7`).
+- **Release & CI Guardrails**: Keep CI `--` comment-skipping banned-construct grep; bump `.zenodo.json` / `CITATION.cff` (with DOI `10.5281/zenodo.25260307`) only at next release tag (`v0.9.0`).
 - **Next 3 Actions**:
-  1. Scope Phase 9 (`EvidenceCore` / `AllergenGraph` / `TimeSeriesCore`).
-  2. Freeze Phase 9 spec & handoff on baseline `52104de`.
-  3. Implement & audit Phase 9.
+  1. Claude: Implement Phase 9 per `audits/phase-9/Phase9-Spec-and-Handoff.md`.
+  2. Gemini: Independent Phase 9 Gate 2 closeout audit.
+  3. ChatGPT / Gemini: Phase 9 Gate 3 adversarial audit & remediation.
 - **Active Blockers**: None.

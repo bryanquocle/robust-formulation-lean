@@ -317,3 +317,46 @@ Phase 8.1 closes Track E operational research (`P8-02b`, `P8-09` batch-mean cave
    - **Rescue (`rescueCaps`) `±10%` (`δ_p = 1/10`) Portion Cliff:** Certified **`.infeasible`** via Farkas ray (active rows `[2, 3, 6, 8, 10, 12, 13, 17]`).
    - **Full Guardbanded Resilient Scale LP (`sphere2018BioLimits` + `e_fib ∈ [0, 2000]` + `±5%` Portion + `defaultBioMargins` + `resilientDepot`):** `1382970729661884051/2498262283685000000` (`$0.553573/person-day`, `x_j ≥ τ_j` on all 7 bins, `checkBioOpScaleDeployable = true`).
    - **Executable `0.1 kg`-Grid Guardbanded `1,000`-Person-Day Depot Sheet (`[63/2, 3439/10, 1439/10, 318/5, 0, 17/10, 161/10]` kg = `600.7 kg`):** `277229/500000` (`$0.554458/person-day`), `.verified` under all 3 tiers (`evaluateFrozenOpDepotSheet`), clearing un-guardbanded `sphere2018BioLimits` + `e_fib ∈ [0, 2000]` + `±5%` portion + `resilientDepot` with slacks: `kcal/0.95 = 5049551/190000` (`+26.58`), `protShare(2000) = 316531/25000` (`+12.66`), `fatShare(2000) = 241274933/1000000` (`+241.27`), `lys/0.95 = 359001/237500` (`+1.51`), `vitA/0.95 = 260553/9500` (`+27.43`), `DON/1.05 = 5003/1750` (`+2.86`), `cornCap = 51/10000` (`5.1 kg`), `lentCap = 51/10000` (`5.1 kg`).
+
+---
+
+## 13. Phase 9: Hierarchical Allergen Cross-Contact, Rework Genealogy & Line Scheduling (`AllergenGraph`)
+
+Phase 9 opens a **second discrete formal-verification engine** alongside `SlabCore.lean` as a strictly additive layer on baseline `v0.8.1` (`26cb180`). All Phases 1–8.1 Lean modules, `python/solve_and_emit.py`, `python/test_solve_and_emit.py`, the 5 existing CSV datasets, and all **58 closed benchmarks** (`7/7` witness files) remain completely untouched and byte-identical. `RobustFormulation/AllergenGraph.lean` has **zero imports** from `RobustFormulation` (pure core Lean `v4.36.0`, zero Mathlib, zero `sorry`, zero `native_decide`/`ofReduceBool`, standard axioms only), paired with a standalone pure-stdlib Python emitter `python/allergen_verify.py` (`python/test_allergen_verify.py`, `--emit-phase9 RobustFormulation/Phase9Witnesses.lean`).
+
+1. **Regulatory & Epistemic Architecture:**
+   - **Two-Level FDA Allergen Taxonomy (`21 U.S.C. § 343(w)`, FALCPA + FASTER Act 2021 adding sesame effective Jan 1, 2023; FDA Final Guidance Edition 5, Jan 2025):**
+     - `AllergenCategory`: all 9 U.S. major categories (`milk`, `egg`, `fish`, `crustaceanShellfish`, `treeNut`, `peanut`, `wheat`, `soybean`, `sesame`).
+     - Specific-source subtypes (`Allergen`): `milk`, `egg`, `fish (FishSpecies)`, `crustaceanShellfish (ShellfishSpecies)`, `treeNut (TreeNutSpecies)`, `peanut`, `wheat`, `soybean`, `sesame`.
+     - Exact **12 FDA Edition 5 recognized tree nuts** (`TreeNutSpecies`): `almond`, `blackWalnut`, `brazilNut`, `californiaWalnut`, `cashew`, `hazelnut`, `heartnut`, `macadamia`, `pecan`, `pineNut`, `pistachio`, `walnut`.
+     - **Coconut** is explicitly excluded from `TreeNutSpecies` and `Allergen` per FDA Edition 5 (Jan 2025); coconut ingredients remain declared by common/usual name in the `21 CFR § 101.4` ingredient list (`non_major_ingredients`).
+   - **Fail-Closed Epistemic States & Rework DAG:**
+     - `AllergenProfile`: `.declared (direct : List Allergen) (supplierCC : List Allergen) | .unknown`. Any `.unknown` lot fails closed (`RunCompliant` / `checkScheduleSafe` reject `.unknown`).
+     - Rework genealogy uses a directed acyclic graph (`ReworkEdge`, validated acyclic via strict topological rank `rank parent < rank child`, proving `¬ ReworkReachable u u`). Bottom-up transitive closure proves multi-hop rework carries every ancestor's `direct`, `supplierCC`, and `.unknown` flag to downstream runs (`rework_transitive_sound`).
+   - **Separation of `21 CFR § 117.135(c)(2)(i)` Cross-Contact Control vs. `(c)(2)(ii)` Labeling & `(c)(3)` Sanitation:**
+     - Equipment lines track **`unmitigatedResidue`**, **`belowLODHistory`**, and **`exposedUnknown`** distinctly.
+     - `CleaningAction.validatedWetWash cleared swabBelowLOD` moves `cleared` from `unmitigatedResidue` into `belowLODHistory` **only** when `swabBelowLOD = true` (never claiming absolute zero residue); `dryBrush` and failed swabs (`swabBelowLOD = false`) clear nothing.
+     - `RunCompliant` enforces simultaneously: (i) `effectiveDirect ⊆ declaredLabel`, (ii) `unmitigatedResidue(line before r) ⊆ effectiveDirect(r)`, (iii) `freeFromClaims` disjoint from all `effectiveDirect`, `effectiveSupplierCC`, `unmitigatedResidue`, and `belowLODHistory`, (iv) valid acyclic non-unknown rework, and (v) non-`.unknown` profile. Precautionary allergen labeling (`"May contain"`, `palDeclared`) **never** satisfies cross-contact control `(ii)` (`pal_does_not_excuse_cross_contact`).
+   - **Four-Valued Verdict Semantics (`AllergenVerdict`):** `.verified | .infeasible | .indeterminate | .invalid`.
+
+2. **Combinatorial Scheduling Optimality (Dilworth Antichain Lower Bound):**
+   - **Lemma (`no_wash_between_implies_subset`):** Between any two runs on the same line with zero intervening effective washes, the earlier run's effective direct allergens remain unmitigated and must be a subset of the later run's effective direct allergens.
+   - **Theorem (`antichain_wash_lower_bound`):** For any finite pairwise-incomparable antichain `K` of length `k` covered by a single-line safe schedule `sched`, `changeoverWashCount sched ≥ K.length - 1` across **every permutation** (no brute-force `n!` enumeration needed).
+   - `evaluateScheduleWithAntichain`: returns `.infeasible` whenever inputs are valid and an antichain `K` covered by the catalog has `K.length > maxWashes + 1`.
+
+3. **Verified Target Phase 9 Benchmarks (`data/allergen_skus.csv`):**
+   - **B1 — 5-SKU Chain Optimum (`SKU0, SKU1, SKU2, SKU4, SKU5` on `Line_A`):** `0` washes `.verified` (`changeoverWashCount = 0`).
+   - **B2 — 6-SKU Antichain (`SKU0..SKU5`, `K₂ = {SKU2 almond, SKU3 walnut}`):**
+     - `0` washes **`.infeasible`** across all `6! = 720` permutations (`antichain_wash_lower_bound`).
+     - `1`-wash optimal schedule `[SKU0, SKU1, SKU3] --(wash [treeNut .walnut])--> [SKU2, SKU4, SKU5]` **`.verified`** (`changeoverWashCount = 1`).
+     - **9-Bit Category Collapse Separation (`nineBit_false_zero_wash_separation`):** Proves a naive 9-bit category mask (`treeNut` bit only) falsely accepts `[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]` at `0` washes while causing an undeclared-walnut violation under `21 U.S.C. § 343(w)`.
+   - **B3 — 7-SKU Size-3 Antichain (`SKU0..SKU6`, `K₃ = {SKU2, SKU3, SKU6}`):**
+     - `≤ 1` wash **`.infeasible`** across all `7! = 5,040` permutations.
+     - `2`-wash optimal schedule `[SKU0, SKU1, SKU6] --(wash [egg, wheat])--> [SKU3] --(wash [treeNut .walnut])--> [SKU2, SKU4, SKU5]` **`.verified`** (`changeoverWashCount = 2`).
+   - **B4 — Case B (2-Hop Rework Recall Trap):** `Run 0 (SKU5, sesame) → Run 1 (SKU4 + sesame declared) → Run 2 (SKU2, omitted sesame)` fails **`.indeterminate`** with kernel proof `.sesame ∈ effectiveDirect ∧ .sesame ∉ declaredLabel`.
+   - **B5 — Cases C & D (Adversarial Rejections):** Rework cycle (`.invalid`), `.unknown` ingredient lot (`.invalid`), PAL `"May contain"` with unmitigated cross-contact (`.indeterminate`), `dryBrush` (`.indeterminate`), failed swab (`swabBelowLOD = false`, `.indeterminate`), rework clashing with `"sesame"` free-from claim (`.indeterminate`).
+   - **B6 — Case E (FDA Edition 5 Coconut Boundary):** `SKU0` (`shredded_coconut` in `21 CFR § 101.4` non-major list, `direct = []`) passes at slot `0` with `0` washes.
+   - **B7 — Case F (Dedicated Line vs. `< LOD` Wet-Washed Line Epistemology):** `SKU0` on dedicated `Line_B` satisfies both `checkScheduleSafe` (`21 CFR § 117.135`) and `checkStrictDedicatedFree` (`belowLODHistory = []`), whereas `SKU0` on `Line_A` after walnut + `< LOD` wet wash passes `checkScheduleSafe` while failing `checkStrictDedicatedFree` (`treeNut .walnut ∈ belowLODHistory`).
+
+4. **Trusted Computing Base (TCB) & Exclusions:**
+   - Trusted (outside Lean kernel): analytical swab limit of detection (LOD), swabbing site selection on physical equipment, supplier allergen COA honesty, shop-floor adherence to validated sanitation SOPs, clinical eliciting-dose (`ED01`/`ED05`) thresholds, and non-U.S. regulatory allergen lists (e.g., EU-14 Annex II, sulfites `≥ 10 ppm`, gluten). All data in `data/allergen_skus.csv` are synthetic benchmark specifications.
