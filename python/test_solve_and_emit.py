@@ -609,9 +609,9 @@ class Phase5Gate3(unittest.TestCase):
     def test_p501_raises(self):
         L, I, T, B = self.L, self.I, self.T, se.DEFAULT_BAND
         bad_lim = replace(L, min_salt=Fraction(1, 10))  # min_salt > max_salt
-        for taus, band, lim, ings in (([], B, L, I), (T + [999], B, L, I),
+        for taus, band, lim, ings in (([], B, L, I), (list(T) + [999], B, L, I),
                                       ([-t for t in T], B, L, I), (T, Fraction(-1), L, I),
-                                      (T, B, bad_lim, I), (T + [0], B, L, I + [self.dup])):
+                                      (T, B, bad_lim, I), (list(T) + [0], B, L, I + [self.dup])):
             with self.assertRaises(ValueError):
                 se.build_scale_slab_lp(lim, ings, taus, band)
             masses = list(se.BATCH_5B1) + [0] * (len(ings) - len(I))
