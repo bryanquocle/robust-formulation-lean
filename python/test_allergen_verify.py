@@ -665,6 +665,80 @@ class Gate3R01ScopedPal(unittest.TestCase):
         self.assertGreater(checked, 20)
 
 
+def lean_check_many(texts):
+    """Compile generated Lean modules (with any appended checks) under `lake env lean`, in
+    parallel. Returns `[(returncode, output)]` in input order."""
+    import shutil
+    import subprocess
+    lake = shutil.which("lake")
+    if lake is None:
+        raise AssertionError("lake not found on PATH: run `lake build` first (CI installs it)")
+    with tempfile.TemporaryDirectory() as td:
+        procs = []
+        for i, text in enumerate(texts):
+            f = Path(td) / f"Custom{i}.lean"
+            f.write_bytes(text.encode("utf-8"))
+            procs.append(subprocess.Popen([lake, "env", "lean", str(f)], cwd=str(ROOT),
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        out = []
+        for p in procs:
+            data, _ = p.communicate(timeout=1800)
+            out.append((p.returncode, data.decode("utf-8", "replace")))
+        return out
+
+
+class WR06WR07Phase9CustomEmit(unittest.TestCase):
+    """WR-06 (doc comments) and WR-07 Option A (Frozen bound to `canonicalSkus7`)."""
+
+    USED = ('SKU1,trial/-lot,milk,,rolled_oats;honey,tree_nut;peanut;sesame,'
+            '"renamed used row"')
+    UNUSED = ('SKU6,a-/b`c,milk;egg;wheat,,cane_sugar;vanilla,tree_nut;peanut;sesame,'
+              '"renamed row unused by B1"')
+
+    def test_doc_safe(self):
+        self.assertEqual(av._lean_doc_safe("oat_coconut_bar"), "oat_coconut_bar")
+        for raw in ("trial/-lot", "a-/b", "x`y", "a---b", "/-/", "-- x", "a\nb"):
+            safe = av._lean_doc_safe(raw)
+            for bad in ("/-", "-/", "--", "`", "\n"):
+                self.assertNotIn(bad, safe, raw)
+
+    def test_canonical_output_unchanged(self):
+        text = av.render_witnesses()
+        self.assertNotIn("canonicalSkus7", text)
+        self.assertNotIn("CustomAllergenSchedule", text)
+
+    def render_custom(self, row_id, row):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "custom.csv"
+            p.write_bytes(replace_row(canon_text(), row_id, row).encode("utf-8"))
+            text = av.render_witnesses(p)
+            skus = av.load_allergen_skus(p)
+        bm = av.benchmarks(skus)
+        return text, skus, bm
+
+    def test_custom_emits_compile_and_match_python(self):
+        cases = []
+        for row_id, row, name, b1, b3 in (("SKU1", self.USED, "trial/-lot", X, X),
+                                         ("SKU6", self.UNUSED, "a-/b`c", V, X)):
+            text, skus, bm = self.render_custom(row_id, row)
+            self.assertIn("CUSTOM CSV", text.splitlines()[0])
+            self.assertIn("def canonicalSkus7", text)
+            self.assertEqual(av.evaluate_frozen_allergen_schedule(bm["b1"]), b1)
+            self.assertEqual(av.evaluate_frozen_allergen_schedule(bm["b3opt"]), b3)
+            self.assertEqual(av.evaluate_designated_plant_schedule(bm["b1"]), V)
+            idx = int(row_id[3:])
+            cases.append(text + (
+                "\nopen RobustFormulation.AllergenGraph RobustFormulation.Phase9Witnesses in\n"
+                f"example : sku{idx}.name = {av.lean_str(name)} := rfl\n"
+                "open RobustFormulation.AllergenGraph RobustFormulation.Phase9Witnesses in\n"
+                f"example : evaluateFrozenAllergenSchedule b1Runs = .{b1} ∧\n"
+                f"    evaluateFrozenAllergenSchedule b3Opt = .{b3} ∧\n"
+                "    evaluateCustomAllergenSchedule b1Runs = .verified ∧\n"
+                "    evaluateCustomAllergenSchedule b3Opt = .verified := by decide +kernel\n"))
+        for code, out in lean_check_many(cases):
+            self.assertEqual(code, 0, out[-3000:])
+
+
 class WR01CombinedCausal(unittest.TestCase):
     """WR-01: same-line order and cross-line rework must admit one happens-before order."""
 

@@ -1484,6 +1484,51 @@ def canonical_provenance(csv_path: Path, skus) -> str:
 
 
 
+def _lean_doc_safe(text: str) -> str:
+    """CSV text made safe inside a generated `/-- ... -/` doc comment (WR-06): `/-` and `-/`
+    can no longer open or close a nested comment, `--` and backticks are neutralized, and
+    control characters become `?`. Plain names (letters, digits, `_`) are unchanged. Only the
+    doc prose changes; Lean string data (`lean_sku`) keeps the exact CSV text."""
+    out = "".join(ch if ch.isprintable() else "?" for ch in str(text)).replace("`", "'")
+    while "/-" in out or "-/" in out or "--" in out:
+        out = out.replace("/-", "/ -").replace("-/", "- /").replace("--", "- -")
+    return out
+
+
+_P9_TIER3 = "/-! ## Tier 3: frozen catalog -/\n"
+_P9_B1 = "/-! ## B1: 5-SKU chain on `Line_A`, zero washes -/\n"
+_P9_SKUS7_DOC = "/-- The frozen 7-SKU catalog, in CSV order. -/\n"
+
+
+def option_a_template_p9(template: str) -> str:
+    """Option A for a CUSTOM CSV (WR-07, Bryan's Decision 2). `checkFrozenAllergenSchedule` and
+    `evaluateFrozenAllergenSchedule` (and their soundness theorems) are bound to
+    `canonicalSkus7`, an independent copy of `FROZEN_ALLERGEN_SKUS`, so they agree with the
+    Python Tier 3 mirror (`.invalid` once a used SKU differs). `checkCustomAllergenSchedule` /
+    `evaluateCustomAllergenSchedule` are bound to the caller catalog `skus7`, and the B1-B7
+    benchmark theorems use the custom twin. Canonical CSVs never use this rewrite."""
+    head, rest = template.split(_P9_TIER3)
+    block, tail = rest.split(_P9_B1)
+    if head.count(_P9_SKUS7_DOC) != 1:
+        raise ValueError("Phase 9 template layout changed")
+    head = head.replace(_P9_SKUS7_DOC, "/-- The caller's 7-SKU catalog from the CUSTOM CSV, in CSV "
+                        "order (not the frozen catalog). -/\n")
+    canon_block = re.sub(r"(?<![\w'])skus7(?![\w'])", "canonicalSkus7", block)
+    custom_block = re.sub(r"(check|evaluate)FrozenAllergenSchedule", r"\1CustomAllergenSchedule",
+                          block).replace("frozen catalog", "caller catalog (custom CSV)")
+    tail = tail.replace("evaluateFrozenAllergenSchedule", "evaluateCustomAllergenSchedule")
+    return (head + _P9_TIER3
+            + "/-! Option A (WR-07): this module was emitted from a CUSTOM CSV. The `Frozen` checks\n"
+              "below are bound to `canonicalSkus7`, an independent copy of the frozen catalog\n"
+              "`FROZEN_ALLERGEN_SKUS`; the caller catalog `skus7` is used only by the `Custom`\n"
+              "checks, which are NOT the frozen Tier 3 benchmark. -/\n\n"
+              "/-- The frozen catalog (`FROZEN_ALLERGEN_SKUS`), independent of the caller CSV. -/\n"
+              "def canonicalSkus7 : List AllergenSKU := [\n  @@canonical_skus7@@]\n\n"
+            + canon_block
+            + "/-! ## Custom catalog: the caller CSV (NOT the frozen Tier 3 benchmark) -/\n\n"
+            + custom_block + _P9_B1 + tail)
+
+
 def render_witnesses(csv_path=CANON_CSV) -> str:
     """Return the full Phase9Witnesses.lean text. Verifies every benchmark first."""
     skus = load_allergen_skus(csv_path)
@@ -1495,7 +1540,8 @@ def render_witnesses(csv_path=CANON_CSV) -> str:
     unk = bm["b5unknown"][0].sku
     catalog[unk.sku_id] = ("skuUnknown", unk)
     sku_defs = "\n\n".join(
-        f"/-- {s.sku_id} `{s.name}` (CSV row {i + 1}). -/\ndef sku{i} : AllergenSKU :=\n  {lean_sku(s)}"
+        f"/-- {_lean_doc_safe(s.sku_id)} `{_lean_doc_safe(s.name)}` (CSV row {i + 1}). -/\n"
+        f"def sku{i} : AllergenSKU :=\n  {lean_sku(s)}"
         for i, s in enumerate(skus))
     tok = {
         "provenance": canonical_provenance(csv_path, skus),
@@ -1507,7 +1553,11 @@ def render_witnesses(csv_path=CANON_CSV) -> str:
                 "b5unknown", "b5pal", "b5dry", "b5failed", "b5passed", "b5clash", "b6",
                 "b7dedicated", "b7milk", "b7walnut"):
         tok["runs_" + key] = lean_runs(bm[key], catalog)
-    return fill_template(LEAN_TEMPLATE_P9, tok)
+    template = LEAN_TEMPLATE_P9
+    if tuple(skus) != FROZEN_ALLERGEN_SKUS:
+        template = option_a_template_p9(LEAN_TEMPLATE_P9)
+        tok["canonical_skus7"] = ",\n  ".join(lean_sku(x) for x in FROZEN_ALLERGEN_SKUS)
+    return fill_template(template, tok)
 
 
 def fill_template(template: str, tok) -> str:
