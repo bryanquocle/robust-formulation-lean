@@ -555,6 +555,65 @@ def check_same_line_rework_causal(runs) -> bool:
     return True
 
 
+def combined_edges(runs) -> tuple:
+    """Lean ``combinedEdges`` (WR-01): same-line order edges, then resolved rework edges."""
+    runs = _runs(runs)
+    out = [(u.run_id, v.run_id) for u in runs for v in runs
+           if u.line == v.line and u.position < v.position]
+    for r in runs:
+        for pid in r.parents:
+            p = lookup_run(runs, pid)
+            if p is not None:
+                out.append((p.run_id, r.run_id))
+    return tuple(out)
+
+
+def combined_ranks(runs) -> tuple:
+    """Lean ``combinedRanks``: Kahn peel with fuel ``len(runs) + 1``; ids on a cycle stay
+    unassigned."""
+    runs = _runs(runs)
+    es = combined_edges(runs)
+    rem = [r.run_id for r in runs]
+    acc = []
+    k = 0
+    for _ in range(len(runs) + 1):
+        ready = [v for v in rem if not any(b == v and a in rem for a, b in es)]
+        if not ready:
+            break
+        rem = [v for v in rem if v not in ready]
+        acc.extend((v, k) for v in ready)
+        k += 1
+    return tuple(acc)
+
+
+def rank_of(ranks, rid) -> int:
+    for a, k in ranks:
+        if a == rid:
+            return k
+    return 0
+
+
+def check_causal_times(runs, t) -> bool:
+    """Lean ``checkCausalTimes``: ``t`` strictly increases along every rework and same-line
+    order edge."""
+    runs = _runs(runs)
+    for r in runs:
+        for pid in r.parents:
+            p = lookup_run(runs, pid)
+            if p is not None and not t(p.run_id) < t(r.run_id):
+                return False
+    return all(not (u.line == v.line and u.position < v.position) or t(u.run_id) < t(v.run_id)
+               for u in runs for v in runs)
+
+
+def check_combined_acyclic(runs) -> bool:
+    """Lean ``checkCombinedAcyclic`` (WR-01): one discrete happens-before order exists across
+    same-line production order and (cross-line) rework ancestry together."""
+    runs = _runs(runs)
+    ranks = combined_ranks(runs)
+    return check_causal_times(runs, lambda rid: rank_of(ranks, rid))
+
+
 def subset(xs, ys) -> bool:
     return all(a in ys for a in xs)
 
@@ -669,7 +728,8 @@ def check_schedule_inputs_valid(runs) -> bool:
     return (check_rework_graph_valid(runs)
             and all(not effective_unknown(runs, r) for r in runs)
             and all(check_positions_increasing(line_runs(runs, r.line)) for r in runs)
-            and check_same_line_rework_causal(runs))
+            and check_same_line_rework_causal(runs)
+            and check_combined_acyclic(runs))
 
 
 def evaluate_line_schedule_from(runs, st0, ln) -> str:

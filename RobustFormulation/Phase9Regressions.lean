@@ -438,4 +438,54 @@ theorem r01_caseA_pal_witness :
     checkRunCompliant ctx st (palWitness ctx st (run 1 1 sku5)) = true := by
   decide +kernel
 
+/-! ## WR-01: combined same-line order + cross-line rework causality -/
+
+/-- On `Line_A`, run 0 precedes run 2; rework needs 2 before 1 before 0. -/
+def wr01Back : List ProductionRun :=
+  [⟨0, "Line_A", 0, sku0, [], [], .none, [1], 2⟩,
+   ⟨1, "Line_B", 0, sku0, [], [], .none, [2], 1⟩,
+   ⟨2, "Line_A", 1, sku0, [], [], .none, [], 0⟩]
+
+/-- Feasible interleaving `A0 → B0 → B1 → A1` with rework `A0 → B0` and `B1 → A1`. -/
+def wr01Interleaved : List ProductionRun :=
+  [⟨0, "Line_A", 0, sku0, [], [], .none, [], 0⟩,
+   ⟨1, "Line_B", 0, sku0, [], [], .none, [0], 1⟩,
+   ⟨2, "Line_B", 1, sku0, [], [], .none, [], 0⟩,
+   ⟨3, "Line_A", 1, sku0, [], [], .none, [2], 1⟩]
+
+/-- The WR-01 loop passes the direct same-line check but is now `.invalid` at Tiers 1–3. -/
+theorem wr01_back_invalid :
+    checkSameLineReworkCausal wr01Back = true ∧ checkCombinedAcyclic wr01Back = false ∧
+    evaluateSchedule wr01Back = .invalid ∧
+    evaluateDesignatedPlantSchedule wr01Back = .invalid ∧
+    evaluateFrozenAllergenSchedule wr01Back = .invalid := by
+  decide +kernel
+
+/-- The WR-01 loop admits no causal order at all. -/
+theorem wr01_back_no_causal_order : ¬ CombinedCausalOrder wr01Back := by
+  intro h
+  have h0 : (wr01Back[0]'(by decide)) ∈ wr01Back := List.getElem_mem _
+  have h1 : (wr01Back[1]'(by decide)) ∈ wr01Back := List.getElem_mem _
+  have h2 : (wr01Back[2]'(by decide)) ∈ wr01Back := List.getElem_mem _
+  exact combinedCausal_no_cycle h _
+    (.trans (.line h0 h2 rfl (by decide))
+      (.trans (.rework 2 h1 h2 (by decide) rfl) (.rework 1 h0 h1 (by decide) rfl)))
+
+/-- Cross-line rework that interleaves without a loop stays `.verified` at Tiers 1–3. -/
+theorem wr01_interleaved_verified :
+    checkCombinedAcyclic wr01Interleaved = true ∧
+    evaluateSchedule wr01Interleaved = .verified ∧
+    evaluateDesignatedPlantSchedule wr01Interleaved = .verified ∧
+    evaluateFrozenAllergenSchedule wr01Interleaved = .verified := by
+  decide +kernel
+
+theorem wr01_interleaved_causal_order : CombinedCausalOrder wr01Interleaved :=
+  checkCombinedAcyclic_sound (by decide +kernel)
+
+/-- Empty schedules and every frozen benchmark keep a combined causal order. -/
+theorem wr01_benchmarks_acyclic :
+    checkCombinedAcyclic [] = true ∧ checkCombinedAcyclic b1Runs = true ∧
+    checkCombinedAcyclic b4Runs = true ∧ checkCombinedAcyclic b7Milk = true := by
+  decide +kernel
+
 end RobustFormulation.Phase9Gate3

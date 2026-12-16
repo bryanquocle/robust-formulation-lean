@@ -665,5 +665,52 @@ class Gate3R01ScopedPal(unittest.TestCase):
         self.assertGreater(checked, 20)
 
 
+class WR01CombinedCausal(unittest.TestCase):
+    """WR-01: same-line order and cross-line rework must admit one happens-before order."""
+
+    def back(self):
+        return [av.make_run(0, A, 0, S[0], parents=(1,), rank=2),
+                av.make_run(1, "Line_B", 0, S[0], parents=(2,), rank=1),
+                av.make_run(2, A, 1, S[0], rank=0)]
+
+    def interleaved(self):
+        return [av.make_run(0, A, 0, S[0]),
+                av.make_run(1, "Line_B", 0, S[0], parents=(0,), rank=1),
+                av.make_run(2, "Line_B", 1, S[0]),
+                av.make_run(3, A, 1, S[0], parents=(2,), rank=1)]
+
+    def test_back_invalid_all_tiers(self):
+        back = self.back()
+        self.assertTrue(av.check_same_line_rework_causal(back))
+        self.assertFalse(av.check_combined_acyclic(back))
+        self.assertEqual(av.evaluate_schedule(back), X)
+        self.assertEqual(av.evaluate_designated_plant_schedule(back), X)
+        self.assertEqual(av.evaluate_frozen_allergen_schedule(back), X)
+        self.assertEqual(av.evaluate_frozen_allergen_schedule(iter(back)), X)
+
+    def test_interleaved_verified_all_tiers(self):
+        runs = self.interleaved()
+        self.assertTrue(av.check_combined_acyclic(runs))
+        self.assertEqual(av.combined_ranks(runs), ((0, 0), (1, 1), (2, 2), (3, 3)))
+        self.assertEqual(av.evaluate_schedule(runs), V)
+        self.assertEqual(av.evaluate_designated_plant_schedule(runs), V)
+        self.assertEqual(av.evaluate_frozen_allergen_schedule(runs), V)
+
+    def test_benchmarks_and_empty_acyclic(self):
+        self.assertTrue(av.check_combined_acyclic([]))
+        swept = 0
+        for key, runs in av.benchmarks(S).items():
+            if all(isinstance(r, av.Run) for r in runs) and av.check_rework_graph_valid(runs):
+                self.assertTrue(av.check_combined_acyclic(runs), key)
+                swept += 1
+        self.assertGreater(swept, 10)
+
+    def test_rank_semantics_match_lean(self):
+        """Ids on a cycle are never assigned and default to rank 0, as `rankOf` does."""
+        ranks = av.combined_ranks(self.back())
+        self.assertEqual(ranks, ())
+        self.assertEqual(av.rank_of(ranks, 5), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
