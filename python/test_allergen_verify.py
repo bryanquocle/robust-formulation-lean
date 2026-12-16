@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -69,7 +70,7 @@ class Isolation(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("python -m unittest python/test_allergen_verify.py", ci)
         self.assertIn("grep -vE '^[^:]+:[0-9]+:[[:space:]]*--'", ci)
-        self.assertIn('"$count" -ne 1182', ci)
+        self.assertIn('"$count" -ne 1236', ci)
 
 
 class Hardening(unittest.TestCase):
@@ -320,6 +321,281 @@ class Emission(unittest.TestCase):
         self.assertEqual(av.lean_str('a"b\\c'), '"a\\"b\\\\c"')
         self.assertEqual(av.lean_str("é"), '"\\xe9"')
         self.assertEqual(unicodedata.normalize("NFC", "é"), "é")
+
+
+# ---------------------------------------------------------------------------------------------
+# Gate 3 remediation (P9-01..P9-12, P9-G01..P9-G03)
+# ---------------------------------------------------------------------------------------------
+
+S = av.FROZEN_ALLERGEN_SKUS
+A, B = "Line_A", "Line_B"
+V, I, X = "verified", "indeterminate", "invalid"
+
+
+def grun(i, j, line=A, **kw):
+    return av.make_run(i, line, i, S[j], **kw)
+
+
+class Gate3Hardening(unittest.TestCase):
+    """P9-02, P9-08, P9-12: constructors, cleaning records, boundaries, iterables."""
+
+    def test_direct_constructor_attacks(self):
+        r = grun(0, 1)
+        for kw in (dict(run_id=True), dict(position=False), dict(rank=True), dict(run_id=-1),
+                   dict(position=-1), dict(rank=-1), dict(parents=(False,)),
+                   dict(parents="0"), dict(label="milk"), dict(pal=("coconut",)),
+                   dict(line=" Line_A"), dict(sku="SKU1"),
+                   dict(cleaning=["wet_wash", (av.W,), True]),
+                   dict(cleaning=("wet_wash", av.W, True)),
+                   dict(cleaning=("wet_wash", (av.W,), "false")),
+                   dict(cleaning=("wet_wash", (av.W,), 1)),
+                   dict(cleaning=("wet_wash",)), dict(cleaning=("mop",))):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                replace(r, **kw)
+        for kw in (dict(name=chr(160)), dict(name=" padded"), dict(unknown=0),
+                   dict(direct="milk"), dict(non_major=("peanut",)), dict(free_from=("nut",))):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                replace(S[1], **kw)
+
+    def test_iterator_parents_materialized(self):
+        parent = grun(0, 5)
+        child = grun(1, 2, B, rank=1, parents=(0,))
+        alt = replace(child, parents=iter([0]))
+        self.assertEqual(alt.parents, (0,))
+        for ev in (av.evaluate_schedule, av.evaluate_designated_plant_schedule,
+                   av.evaluate_frozen_allergen_schedule):
+            self.assertEqual(ev([parent, child]), I)
+            self.assertEqual(ev([parent, alt]), I)
+            self.assertEqual(ev(iter([parent, child])), I)
+
+    def test_object_new_bypass_raises_value_error(self):
+        ghost = object.__new__(av.Run)
+        ghost_sku = object.__new__(av.SKU)
+        for call in (lambda: av.evaluate_schedule([ghost]),
+                     lambda: av.check_schedule_safe((ghost,)),
+                     lambda: av.lean_run(ghost, {}),
+                     lambda: av.lean_sku(ghost_sku),
+                     lambda: av.make_run(0, A, 0, ghost_sku),
+                     lambda: av.check_covers_catalog([ghost_sku], [])):
+            with self.assertRaises(ValueError):
+                call()
+
+    def test_cleaning_validator_everywhere(self):
+        bad = ("wet_wash", (av.W,), "false")
+        for call in (lambda: av.is_effective_wash(bad), lambda: av.lean_cleaning(bad),
+                     lambda: av.is_effective_wash(["none"]), lambda: av.wet_wash(av.W, True)):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertTrue(av.is_effective_wash(av.wet_wash((av.W,), True)))
+        self.assertEqual(av.lean_cleaning(av.wet_wash((), False)), "(.validatedWetWash [] false)")
+
+    def test_generators_match_tuples_on_every_entry_point(self):
+        bm = av.benchmarks(S)
+        three = bm["b4"]
+        g = lambda xs: (x for x in xs)  # noqa: E731
+        self.assertEqual(av.effective_direct(g(three), three[-1]),
+                         av.effective_direct(three, three[-1]))
+        self.assertIn("sesame", av.effective_direct(g(three), three[-1]))
+        for f in (av.check_rework_graph_valid, av.check_schedule_inputs_valid,
+                  av.check_schedule_safe, av.evaluate_schedule, av.check_strict_dedicated_safe,
+                  av.check_designated_inputs, av.evaluate_designated_plant_schedule,
+                  av.check_frozen_allergen_schedule, av.evaluate_frozen_allergen_schedule,
+                  av.check_nine_bit_line, av.changeover_wash_count, av.check_single_line,
+                  av.check_same_line_rework_causal, av.check_line_b_allergen_free):
+            for key in ("b1", "b2opt", "b4", "b5cycle", "b7milk"):
+                self.assertEqual(f(g(bm[key])), f(bm[key]), (f.__name__, key))
+        self.assertEqual(av.evaluate_schedule_with_antichain(1, g(bm["b2opt"]), g(bm["K2"])), V)
+        self.assertEqual(av.check_line_from(g(three), av.EMPTY_STATE, g(three)),
+                         av.check_line_from(three, av.EMPTY_STATE, three))
+        self.assertEqual(av.verify_benchmarks(g(S)), av.verify_benchmarks(S))
+        self.assertEqual(dict(av.sku_map(g(S))), dict(av.sku_map(S)))
+        self.assertEqual(av.greedy_wash_schedule(g(S[:3])), av.greedy_wash_schedule(S[:3]))
+        self.assertEqual(av.optimal_single_line_schedule(g(S[:6])),
+                         av.optimal_single_line_schedule(S[:6]))
+
+    def test_frozen_catalog_pin(self):
+        self.assertTrue(av.check_is_frozen_catalog(S))
+        self.assertTrue(av.check_is_frozen_catalog(iter(S)))
+        renamed = (S[0], replace(S[1], name="changed_name")) + S[2:]
+        self.assertFalse(av.check_is_frozen_catalog(renamed))
+        with self.assertRaises(ValueError):
+            av.benchmarks(S[:6])
+        with self.assertRaises(ValueError):
+            av.verify_benchmarks(S[1:] + S[:1])
+        info = av.verify_benchmarks(renamed)  # Tier 2 holds, Tier 3 must be invalid
+        self.assertEqual(info["max_antichain_6"], ("SKU2", "SKU3"))
+        r = av.make_run(0, A, 0, renamed[1])
+        self.assertEqual(av.evaluate_frozen_allergen_schedule([r]), X)
+        self.assertFalse(av.check_frozen_allergen_schedule([r]))
+        self.assertTrue(av.check_frozen_allergen_schedule([grun(0, 1)]))
+
+    def test_custom_catalog_emits_with_custom_banner(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "renamed.csv"
+            with p.open("w", encoding="utf-8", newline="") as h:
+                h.write(canon_text().replace("milk_whey_bar", "changed_name", 1))
+            out = Path(d) / "out.lean"
+            text = av.emit_phase9(out, p)
+            self.assertIn("CUSTOM CSV, differs from FROZEN_ALLERGEN_SKUS", text)
+
+
+class Gate3NonMajorScreen(unittest.TestCase):
+    """P9-10: exact-token screen on non_major_ingredients (derivatives stay TCB)."""
+
+    def test_major_tokens_rejected(self):
+        for bad in ("peanut", "Peanut", "soy_lecithin", "almond-flour", "tree nut pieces",
+                    "crustacean:shellfish", "brazil_nut_butter", "pine_nut", "sesame_seeds",
+                    "japanese-walnut", "filbert", "soya", "egg", "wheat_flour", "fish_sauce",
+                    "shellfish_stock", "whole_milk_powder", "macadamia"):
+            with self.assertRaises(ValueError, msg=bad):
+                av._ag_non_major((bad,))
+            with self.assertRaises(ValueError, msg=bad):
+                av.make_sku("X", "x", (), non_major=(bad,))
+
+    def test_non_major_names_accepted(self):
+        ok = ("shredded_coconut", "rolled_oats", "eggplant", "nutmeg", "buckwheat",
+              "sodium_caseinate", "whey", "tahini", "ovalbumin")
+        self.assertEqual(av._ag_non_major(iter(ok)), ok)
+        self.assertIn("shredded_coconut", S[0].non_major)
+
+    def test_csv_rejects_major_token_in_non_major(self):
+        with self.assertRaises(ValueError):
+            av.parse_allergen_csv_text(canon_text().replace("rolled_oats", "peanut", 1))
+
+    def test_tcb_documented(self):
+        doc = av.__doc__
+        for phrase in ("sodium_caseinate", "Seafood List", "321(qq)(2)"):
+            self.assertIn(phrase, doc)
+
+
+class Gate3Engine(unittest.TestCase):
+    """P9-01, P9-03, P9-04, P9-05, P9-06, P9-09, P9-11, P9-G01..G03 mirror verdicts."""
+
+    def test_same_line_causal_rework(self):
+        F = av.evaluate_frozen_allergen_schedule
+        self.assertEqual(F([grun(0, 1, parents=(1,), rank=1), grun(1, 1)]), X)
+        loop = [grun(0, 1, parents=(3,), rank=1), grun(1, 1), grun(2, 1, B, parents=(1,), rank=1),
+                grun(3, 1, B)]
+        self.assertNotEqual(F(loop), V)
+        self.assertEqual(av.evaluate_schedule(
+            [av.make_run(0, A, 5, S[1]), av.make_run(1, B, 0, S[1], parents=(0,), rank=1)]), V)
+
+    def test_duplicate_parents_and_diamond_closure(self):
+        parent = grun(0, 5)
+        child = grun(1, 2, B, rank=1, parents=(0,))
+        dup = replace(child, parents=(0, 0))
+        self.assertFalse(av.check_rework_graph_valid([parent, dup]))
+        self.assertEqual(av.evaluate_schedule([parent, dup]), X)
+        self.assertEqual(set(av.effective_direct([parent, dup], dup)),
+                         set(S[5].direct) | set(S[2].direct))
+        self.assertEqual(len(av.effective_direct([parent, dup], dup)),
+                         len(set(av.effective_direct([parent, dup], dup))))
+        # Depth-15 duplicate-parent chain (invalid) and a valid depth-15 diamond DAG: no blowup.
+        s1 = S[1]
+        chain = [av.make_run(0, A, 0, s1)] + [
+            av.make_run(k, A, k, s1, parents=(k - 1, k - 1), rank=k) for k in range(1, 16)]
+        self.assertEqual(av.evaluate_schedule(chain), X)
+        self.assertEqual(av.effective_direct(chain, chain[-1]), ("milk",))
+        diamond = [av.make_run(0, A, 0, s1), av.make_run(1, A, 1, s1)]
+        for layer in range(1, 16):
+            for j in (0, 1):
+                rid = 2 * layer + j
+                diamond.append(av.make_run(rid, A, rid, s1,
+                                           parents=(2 * layer - 2, 2 * layer - 1), rank=layer))
+        self.assertTrue(av.check_rework_graph_valid(diamond))
+        self.assertEqual(av.evaluate_schedule(diamond), V)
+
+    def test_antichain_preconditions(self):
+        ab = [grun(0, 2), grun(1, 3, B)]
+        K = (S[2].direct, S[3].direct)
+        self.assertEqual(av.evaluate_schedule_with_antichain(0, ab, K), X)
+        self.assertEqual(av.evaluate_schedule_with_antichain(0, [grun(0, 2)],
+                                                             (S[2].direct, S[2].direct)), X)
+        bm = av.benchmarks(S)
+        self.assertEqual(av.evaluate_schedule_with_antichain(0, bm["catalog6"], bm["K2"]),
+                         "infeasible")
+
+    def test_label_consistency(self):
+        E = av.evaluate_schedule
+        self.assertEqual(E([grun(0, 1, pal=("milk",))]), I)
+        self.assertEqual(E([grun(0, 0, pal=("peanut",))]), I)
+        self.assertEqual(E([grun(0, 0, label=("peanut",))]), I)
+        cc = av.make_sku("CC", "milk_lot_sesame_cc", ("milk",), supplier_cc=("sesame",))
+        self.assertEqual(E([av.make_run(0, A, 0, cc)]), I)
+        self.assertEqual(E([av.make_run(0, A, 0, cc, pal=("sesame",))]), V)
+        runs = [grun(0, 3), grun(1, 2)]
+        st = av.after_run(runs, av.EMPTY_STATE, runs[0])
+        self.assertEqual(av.check_cross_contact_safe(runs, st, runs[1]),
+                         av.check_cross_contact_safe(runs, st, replace(runs[1], pal=(av.W,))))
+        self.assertEqual(av.check_cross_contact_safe(runs, st, runs[1]),
+                         av.check_cross_contact_safe(runs, st,
+                                                     replace(runs[1], label=S[2].direct + (av.W,))))
+
+    def test_strict_dedicated_and_line_b(self):
+        bm = av.benchmarks(S)
+        ded = bm["b7dedicated"]
+        forged = av.make_run(0, B, 0, S[5], av.DEDICATED)
+        self.assertTrue(av.check_strict_dedicated_free(ded, ded[0]))
+        self.assertFalse(av.check_strict_dedicated_free(ded, forged))
+        self.assertIsNone(av.run_state_before(ded, forged))
+        self.assertFalse(av.check_strict_dedicated_free(bm["b5unknown"], bm["b5unknown"][0]))
+        self.assertFalse(av.check_strict_dedicated_free(bm["b5cycle"], bm["b5cycle"][0]))
+        for ev in (av.evaluate_designated_plant_schedule, av.evaluate_frozen_allergen_schedule):
+            self.assertEqual(ev([grun(0, 5, B)]), I)
+            self.assertEqual(ev([grun(0, 1, B), grun(1, 1, B)]), I)
+            self.assertEqual(ev(ded), V)
+
+    def test_shift_chaining(self):
+        ctx = [grun(0, 3), grun(1, 2)]
+        st = av.final_line_state(ctx, av.EMPTY_STATE, ctx[:1])
+        self.assertIn(av.W, st[0])
+        self.assertTrue(av.check_line_from(ctx, av.EMPTY_STATE, ctx[1:]))
+        self.assertFalse(av.check_line_from(ctx, st, ctx[1:]))
+        self.assertEqual(av.evaluate_line_schedule_from(ctx, av.EMPTY_STATE, A), I)
+        self.assertEqual(av.evaluate_line_schedule_from(ctx[1:], st, A), I)
+        self.assertEqual(av.evaluate_line_schedule_from(ctx[1:], av.EMPTY_STATE, A), V)
+        with self.assertRaises(ValueError):
+            av.evaluate_line_schedule_from(ctx, ((), (), False), A)
+
+    def test_possible_cross_contact_carry_over(self):
+        E = av.evaluate_schedule
+        cc = av.make_sku("CC", "milk_lot_sesame_cc", ("milk",), supplier_cc=("sesame",))
+        plain = av.make_sku("P", "plain_milk_bar", ("milk",))
+        r0 = av.make_run(0, A, 0, cc, pal=("sesame",))
+        wash = av.wet_wash(("sesame",), True)
+        self.assertEqual(E([r0, grun(1, 1)]), I)
+        self.assertEqual(E([r0, grun(1, 1, cleaning=av.DRY_BRUSH)]), I)
+        self.assertEqual(E([r0, av.make_run(1, A, 1, plain)]), I)
+        self.assertEqual(E([r0, av.make_run(1, A, 1, plain, pal=("sesame",))]), V)
+        self.assertEqual(E([r0, grun(1, 1, cleaning=wash)]), I)
+        self.assertEqual(E([r0, av.make_run(1, A, 1, plain, wash)]), V)
+        st = av.step_cleaning(av.after_run([r0], av.EMPTY_STATE, r0), wash)
+        self.assertEqual(st[1], ())
+        self.assertIn("sesame", st[2])
+
+    def test_b4_isolated_control(self):
+        ses = av.make_sku("S", "sesame_paste_lot", ("sesame",))
+        milk = av.make_sku("M", "milk_lot", ("milk",))
+        almond = av.make_sku("A", "almond_lot", ("tree_nut:almond",))
+
+        def iso(label):
+            return [av.make_run(0, A, 0, ses),
+                    av.make_run(1, A, 1, milk, label=("milk", "sesame"), parents=(0,), rank=1),
+                    av.make_run(2, A, 2, almond, label=label, parents=(1,), rank=2)]
+
+        fail = iso(("tree_nut:almond", "milk"))
+        self.assertEqual(av.evaluate_schedule(fail), I)
+        self.assertIn("sesame", av.effective_direct(fail, fail[2]))
+        self.assertEqual(set(av.effective_direct(fail, fail[2])) - set(fail[2].label), {"sesame"})
+        self.assertEqual(av.evaluate_schedule(iso(("tree_nut:almond", "milk", "sesame"))), V)
+
+    def test_covers_catalog(self):
+        bm = av.benchmarks(S)
+        self.assertTrue(av.check_covers_catalog((S[0], S[1], S[2], S[4], S[5]), bm["b1"]))
+        self.assertTrue(av.check_covers_catalog(S[:6], bm["b2opt"]))
+        self.assertTrue(av.check_covers_catalog(S, bm["b3opt"]))
+        self.assertTrue(av.check_schedule_safe([]))
+        self.assertFalse(av.check_covers_catalog(S, []))
 
 
 if __name__ == "__main__":

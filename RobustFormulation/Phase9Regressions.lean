@@ -178,3 +178,194 @@ theorem altered_sku_frozen_invalid :
   decide +kernel
 
 end RobustFormulation.Phase9Regressions
+
+/-! # Gate 3 remediation regressions -/
+
+namespace RobustFormulation.Phase9Gate3
+open RobustFormulation.AllergenGraph RobustFormulation.Phase9Witnesses
+open RobustFormulation.Phase9Regressions (run)
+
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 100000
+
+/-! ## P9-01: same-line causal rework -/
+
+theorem same_line_future_rework_invalid :
+    evaluateSchedule [{ run 0 0 sku1 with reworkParents := [1], topoRank := 1 }, run 1 1 sku1] =
+      .invalid := by
+  decide +kernel
+
+/-- Cross-line rework is allowed whatever the positions on the two lines. -/
+theorem cross_line_rework_allowed :
+    evaluateSchedule [run 0 5 sku1, run 1 0 sku1 .none [0] 1 "Line_B"] = .verified := by
+  decide +kernel
+
+/-! ## P9-G02: duplicate rework parents -/
+
+theorem duplicate_parent_invalid :
+    evaluateSchedule [run 0 0 sku1, run 1 1 sku1 .none [0, 0] 1] = .invalid := by
+  decide +kernel
+
+/-! ## P9-03 / P9-G03: antichain evaluator preconditions -/
+
+theorem multiline_antichain_invalid :
+    evaluateScheduleWithAntichain 0 [run 0 0 sku2, run 1 0 sku3 .none [] 0 "Line_B"] K2 =
+      .invalid := by
+  decide +kernel
+
+theorem non_antichain_K_invalid :
+    evaluateScheduleWithAntichain 0 [run 0 0 sku2] [skuDirect sku2, skuDirect sku2] =
+      .invalid := by
+  decide +kernel
+
+/-- Two lines and the 3-element antichain `K₃`: at least one wash in total. -/
+theorem K3_two_lines_bound (sched : List ProductionRun)
+    (hl : ∀ r ∈ sched, r.line ∈ ["Line_A", "Line_B"]) (hs : checkScheduleSafe sched = true)
+    (hc : CoversAntichain sched sched K3) : 1 ≤ changeoverWashCount sched := by
+  have := multiline_antichain_wash_lower_bound sched ["Line_A", "Line_B"] K3 (by decide) hl hs
+    (checkAntichain_sound K3_antichain) hc
+  have hK : K3.length = 3 := rfl
+  simp only [hK, List.length_cons, List.length_nil] at this
+  omega
+
+/-- The bound is attained: almond then walnut (washing almond) on `Line_A`, egg/wheat on
+    `Line_B`. -/
+def twoLineK3 : List ProductionRun :=
+  [run 0 0 sku2, run 1 1 sku3 (.validatedWetWash [.treeNut .almond] true),
+   run 2 0 sku6 .none [] 0 "Line_B"]
+
+theorem twoLineK3_one_wash :
+    checkScheduleSafe twoLineK3 = true ∧ changeoverWashCount twoLineK3 = 1 ∧
+    checkAntichainCovered twoLineK3 K3 = true := by
+  decide +kernel
+
+/-! ## P9-04: label consistency -/
+
+/-- A milk lot that its supplier says may contain sesame. -/
+def skuCC : AllergenSKU := ⟨"CC", "milk_lot_sesame_cc", .declared [.milk] [.sesame], [], []⟩
+
+theorem pal_matching_direct_indeterminate :
+    evaluateSchedule [{ run 0 0 sku1 with palDeclared := [.milk] }] = .indeterminate := by
+  decide +kernel
+
+theorem pal_overlapping_free_from_indeterminate :
+    evaluateSchedule [{ run 0 0 sku0 with palDeclared := [.peanut] }] = .indeterminate := by
+  decide +kernel
+
+theorem label_overlapping_free_from_indeterminate :
+    evaluateSchedule [{ run 0 0 sku0 with declaredLabel := [.peanut] }] = .indeterminate := by
+  decide +kernel
+
+theorem supplier_cc_missing_from_pal_indeterminate :
+    evaluateSchedule [run 0 0 skuCC] = .indeterminate := by
+  decide +kernel
+
+theorem supplier_cc_covered_by_pal_verified :
+    evaluateSchedule [{ run 0 0 skuCC with palDeclared := [.sesame] }] = .verified := by
+  decide +kernel
+
+/-- Cross-contact safety is still independent of the "may contain" statement. -/
+theorem pal_still_does_not_excuse_cross_contact :
+    checkCrossContactSafe [run 0 0 sku3, run 1 1 sku2] (afterRun [run 0 0 sku3, run 1 1 sku2]
+        emptyLineState (run 0 0 sku3)) { run 1 1 sku2 with palDeclared := [.treeNut .walnut] } =
+      false := by
+  rw [pal_does_not_excuse_cross_contact]
+  decide +kernel
+
+/-! ## P9-05 / P9-G01: strict dedicated line, `Line_B` policy, shift chaining -/
+
+theorem lineB_sesame_bar_tier2_indeterminate :
+    evaluateDesignatedPlantSchedule [run 0 0 sku5 .none [] 0 "Line_B"] = .indeterminate := by
+  decide +kernel
+
+theorem lineB_sesame_bar_tier3_indeterminate :
+    evaluateFrozenAllergenSchedule [run 0 0 sku5 .none [] 0 "Line_B"] = .indeterminate := by
+  decide +kernel
+
+/-- A record forged with the id of B7's dedicated run but another SKU. -/
+def forgedRun : ProductionRun := ⟨0, "Line_B", 0, sku5, skuDirect sku5, [], .dedicatedLine, [], 0⟩
+
+theorem forged_run_not_strict : checkStrictDedicatedFree b7Dedicated forgedRun = false := by
+  decide +kernel
+
+theorem unknown_run_not_strict :
+    checkStrictDedicatedFree b5Unknown (b5Unknown[0]'(by decide)) = false := by
+  decide +kernel
+
+/-- Walnut on shift 1, almond on shift 2 with no wash: the second shift alone looks clean, but
+    chained from shift 1's final state it fails. -/
+def shiftCtx : List ProductionRun := [run 0 0 sku3, run 1 1 sku2]
+
+theorem two_shift_chaining :
+    checkLineFrom shiftCtx emptyLineState [run 1 1 sku2] = true ∧
+    checkLineFrom shiftCtx (finalLineState shiftCtx emptyLineState [run 0 0 sku3])
+      [run 1 1 sku2] = false ∧
+    evaluateLineScheduleFrom shiftCtx emptyLineState "Line_A" = .indeterminate := by
+  decide +kernel
+
+theorem two_shift_concat_iff :
+    checkLineFrom shiftCtx emptyLineState ([run 0 0 sku3] ++ [run 1 1 sku2]) = false := by
+  rw [Bool.eq_false_iff]
+  intro h
+  exact absurd ((line_concat_iff_continue _ _ _ _).1 h).2 (by decide +kernel)
+
+/-! ## P9-06: possible supplier cross-contact carried on equipment -/
+
+def skuPlain : AllergenSKU := ⟨"P", "plain_milk_bar", .declared [.milk] [], [], []⟩
+
+def ccRun : ProductionRun := { run 0 0 skuCC with palDeclared := [.sesame] }
+
+theorem unwashed_cc_blocks_free_from :
+    evaluateSchedule [ccRun, run 1 1 sku1] = .indeterminate := by decide +kernel
+
+theorem dryBrush_cc_blocks_free_from :
+    evaluateSchedule [ccRun, run 1 1 sku1 .dryBrush] = .indeterminate := by decide +kernel
+
+theorem unwashed_cc_requires_pal :
+    evaluateSchedule [ccRun, run 1 1 skuPlain] = .indeterminate ∧
+    evaluateSchedule [ccRun, { run 1 1 skuPlain with palDeclared := [.sesame] }] = .verified := by
+  decide +kernel
+
+/-- A passing sesame wash moves the possible cross-contact into below-LOD history: still no
+    sesame-free claim, but no "may contain" needed. -/
+theorem washed_cc_history :
+    evaluateSchedule [ccRun, run 1 1 sku1 (.validatedWetWash [.sesame] true)] = .indeterminate ∧
+    evaluateSchedule [ccRun, run 1 1 skuPlain (.validatedWetWash [.sesame] true)] = .verified := by
+  decide +kernel
+
+/-! ## P9-09: isolated two-hop rework control -/
+
+def skuSesameLot : AllergenSKU := ⟨"S", "sesame_paste_lot", .declared [.sesame] [], [], []⟩
+def skuMilkLot : AllergenSKU := ⟨"M", "milk_lot", .declared [.milk] [], [], []⟩
+def skuAlmondLot : AllergenSKU := ⟨"A", "almond_lot", .declared [.treeNut .almond] [], [], []⟩
+
+def b4Isolated (lastLabel : List Allergen) : List ProductionRun :=
+  [run 0 0 skuSesameLot,
+   ⟨1, "Line_A", 1, skuMilkLot, [.milk, .sesame], [], .none, [0], 1⟩,
+   ⟨2, "Line_A", 2, skuAlmondLot, lastLabel, [], .none, [1], 2⟩]
+
+def b4IsolatedFail : List ProductionRun := b4Isolated [.treeNut .almond, .milk]
+def b4IsolatedPass : List ProductionRun := b4Isolated [.treeNut .almond, .milk, .sesame]
+
+/-- The only failing rule is the undeclared sesame carried two hops into run 2. -/
+theorem b4_isolated_fail :
+    evaluateSchedule b4IsolatedFail = .indeterminate ∧
+    Allergen.sesame ∈ effectiveDirect b4IsolatedFail (b4IsolatedFail[2]'(by decide)) ∧
+    Allergen.sesame ∉ (b4IsolatedFail[2]'(by decide)).declaredLabel := by
+  decide +kernel
+
+theorem b4_isolated_pass : evaluateSchedule b4IsolatedPass = .verified := by decide +kernel
+
+/-! ## P9-11: catalog coverage versus the empty schedule -/
+
+theorem covers_catalog_b1_b3 :
+    checkCoversCatalog [sku0, sku1, sku2, sku4, sku5] b1Runs = true ∧
+    checkCoversCatalog (skus7.take 6) b2Opt = true ∧
+    checkCoversCatalog skus7 b3Opt = true := by
+  decide +kernel
+
+theorem empty_schedule_safe_but_uncovered :
+    checkScheduleSafe [] = true ∧ checkCoversCatalog skus7 [] = false := by
+  decide +kernel
+
+end RobustFormulation.Phase9Gate3

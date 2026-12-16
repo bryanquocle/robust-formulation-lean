@@ -1,17 +1,14 @@
 # State
 
-- **Phase**: **Phase 9 (`Option 9B — AllergenGraph`) Gate 3 adjudicated by Gemini; Claude Code remediation pending on local `main` (unpushed)**
-- **Baseline / Remote**: `origin` = `https://github.com/bryanquocle/robust-formulation-lean` (public, Apache-2.0); `v0.8.1` (`ac1ff24`, Zenodo `10.5281/zenodo.25260307` / `25260308`); Phase 9 freeze `40a4b7b`; impl `6ec640a`; ChatGPT audit `26ab178`
+- **Phase**: **Phase 9 (`Option 9B — AllergenGraph`) Gate 3 remediation implemented on local `main` (unpushed); awaiting Gemini closeout review**
+- **Baseline / Remote**: `origin` = `https://github.com/bryanquocle/robust-formulation-lean` (public, Apache-2.0); `v0.8.1` (`ac1ff24`, Zenodo `10.5281/zenodo.25260307` / `25260308`); Phase 9 freeze `40a4b7b`; impl `6ec640a`; ChatGPT audit `26ab178`; adjudication `438ef22`
 - **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (Python `3.9.7`, SciPy `1.7.1`; `allergen_verify.py` stdlib-only)
-- **Phase 9 Gate 3 Adjudication**:
-  - `audits/phase-9/Phase9-Gemini-Adjudication.md` & `audits/phase-9/Phase9-Claude-Remediation.md`.
-  - **15 total findings**: `P9-01`–`P9-12` reproduced plus 3 independent Gemini findings (`P9-G01` forged-run/validity bypass in `checkRunStrictDedicatedFree`, `P9-G02` duplicate `reworkParents` $2^n$ blowup, `P9-G03` non-antichain `K` ignored).
-  - **10 release-blocking**: `P9-01`, `P9-02`, `P9-03`, `P9-04`, `P9-05`, `P9-07`, `P9-08`, `P9-10`, `P9-12`, `P9-G01`; **5 non-blocking**: `P9-06`, `P9-09`, `P9-11`, `P9-G02`, `P9-G03`.
-- **Verified Baseline (`26ab178`)**: `lake build` 68 jobs, 0 warnings; AxiomAudit `1182` theorems, standard axioms only; `Phase9Attack.lean` exit 0; Python `36/36` + `172/172`, 0 skips; `8/8` witnesses byte-identical (`96905cbd`); `AllergenGraph.lean` 0 imports; `Phase9-Handoff.md` replay exit 0.
-- **Open Policy Sign-offs for Bryan**: narrow `SPEC.md §13.3 B2`/`B7` reconciliation (`P9-07`), Tier 2/3 `Line_B` allergen-free policy (`P9-05`), and `possibleCrossContactResidue` equipment carryover policy (`P9-06`).
-- **Release & CI Guardrails**: Keep CI `--` comment-skipping grep; update CI `AxiomAudit` count when adding `Phase9Gate3` theorems. Bump `.zenodo.json`/`CITATION.cff` only when cutting `v0.9.0`.
+- **Gate 3 remediation (Waves 1–6, all 15 findings)**: Python `SKU`/`Run` `__post_init__` + boundary re-checks, `_validate_cleaning`, iterables materialized once, Tier 3 pinned to `FROZEN_ALLERGEN_SKUS` (`P9-02/08/12`); Nodup parents, same-line causal rework, single-line + antichain guards, `multiline_antichain_wash_lower_bound` (`P9-01/03/G02/G03`); `LabelConsistent` + label/PAL-independent `checkCrossContactSafe`, non-major exact-token screen, isolated B4 control (`P9-04/09/10`); whole-record `runStateBefore`, strict check requires valid inputs, `checkLineBAllergenFree` in Tier 2/3, `finalLineState` + `line_concat_iff_continue`, `LineState.possibleCrossContactResidue`, `checkCoversCatalog` (`P9-05/06/11/G01`); SPEC §13.3 B2/B7 + §13.4 six levels and TCB (`P9-07/10`).
+- **Verified (Gate 3 commit)**: `lake build` 68 jobs, 0 warnings; AxiomAudit `1236` theorems, standard axioms only; Python `56/56` + `172/172`, 0 skips; `8/8` witnesses byte-identical (Phase9Witnesses `77f8b944`); `AllergenGraph.lean` 0 imports; frozen Phase 1–8.1 diff empty.
+- **Attack replays**: P5/P7/P8/P8.1 exit 0; P6 exit 1 (7 expected errors); `Phase9Attack.lean` exit 1 on `p9_01/03/04/05/06` plus two Line_B-policy side effects (`P9-02` line 26, `P9-11` line 107); `p9_07/09/10/12` and the P9-06 controls still compile.
+- **Policy choices made per the remediation doc (Bryan may still overrule)**: SPEC §13.3 B2/B7 wording, `Line_B` major-allergen-free rule, `possibleCrossContactResidue` carry-over rule.
+- **Release & CI Guardrails**: Keep CI `--` comment-skipping grep; CI count now `1236`. Bump `.zenodo.json`/`CITATION.cff` only when cutting `v0.9.0`. No push, tag or Zenodo without Bryan.
 - **Next 3 Actions**:
-  1. Bryan: confirm `SPEC §13.3` reconciliation (`B2`/`B7`), `Line_B` policy, and `P9-06` carry-over rule.
-  2. Claude Code: execute Waves 1–6 per `audits/phase-9/Phase9-Claude-Remediation.md`.
-  3. Gemini: Phase 9 Gate 3 closeout audit before any `v0.9.0` push/Zenodo deposit.
-- **Active Blockers**: 10 blocking Gate 3 findings awaiting Claude Code remediation.
+  1. Gemini: Gate 3 closeout review of the remediation commit.
+  2. Bryan: confirm or overrule the three policy choices above.
+  3. After sign-off: cut `v0.9.0` (README, CITATION, `.zenodo.json`, tag, Zenodo).

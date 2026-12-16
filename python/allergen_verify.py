@@ -3,7 +3,25 @@
 * ``validate_allergen_csv`` / ``load_allergen_skus``: strict parsing of ``data/allergen_skus.csv``.
 * An exact mirror of the Lean checker in ``RobustFormulation/AllergenGraph.lean`` (rework
   closure with fuel, line simulation, verdicts, antichain check, wash count, 9-bit checker,
-  strict dedicated-line check, designated wrappers).
+  strict dedicated-line check, designated wrappers). Rework closures are memoized and
+  de-duplicated in Python (Lean keeps lists with repeats; every check is set-based, so the
+  verdicts agree).
+* Input hardening: ``SKU`` / ``Run`` validate in ``__post_init__`` and again at every public
+  boundary, so records built by bypassing ``__init__`` raise ``ValueError``; iterables are
+  materialized once.
+* ``non_major_ingredients`` pass an exact-token screen that rejects canonical major-allergen
+  category and tree-nut species tokens (``shredded_coconut`` stays accepted, FDA Edition 5).
+  Protein derivatives (sodium_caseinate, whey, ovalbumin, tahini), FDA Seafood List species
+  names and 21 U.S.C. § 321(qq)(2)(A)-(B) highly refined oil / petition exemptions are NOT
+  resolved by token matching; they are trusted inputs (master BOM and supplier COA), outside
+  Phase 9's checked scope.
+
+Legal and epistemic levels (kept separate): 21 U.S.C. § 343(w) direct and rework declaration;
+21 U.S.C. § 343(a) truthful labels (free-from, "may contain"); 21 CFR § 117.135(c)(2)/(c)(3)
+cross-contact, labeling and sanitation controls; 21 CFR § 101.4(a) ordinary ingredient names
+(coconut); FDA Final Guidance Edition 5 (Jan 2025, non-binding: 12 tree nuts, coconut out,
+voluntary PAL); and conservative internal plant policy (Line_B major-allergen-free, a dedicated
+line has no below-LOD history, free-from has zero tolerance for below-LOD history).
 * A Dilworth solver (maximum antichain plus minimum chain cover by bipartite matching) that
   certifies the optimal wash counts used by the benchmarks.
 * ``--emit-phase9 PATH``: writes ``RobustFormulation/Phase9Witnesses.lean`` after every benchmark
@@ -139,6 +157,57 @@ def _ag_allergens(v, label="allergens") -> tuple:
     return xs
 
 
+MAJOR_TOKENS = frozenset((
+    "milk", "egg", "fish", "crustacean_shellfish", "crustacean", "shellfish", "tree_nut",
+    "peanut", "wheat", "soybean", "soy", "soya", "sesame",
+    "almond", "black_walnut", "brazil_nut", "california_walnut", "cashew", "filbert",
+    "hazelnut", "filbert_hazelnut", "heartnut", "japanese_walnut", "heartnut_japanese_walnut",
+    "macadamia", "pecan", "pine_nut", "pistachio", "walnut"))
+
+
+def _non_major_token_hit(item: str):
+    """First canonical major-allergen token in ``item`` (casefolded, split on ``_ - : `` and
+    whitespace, every contiguous token run rejoined with ``_``), else None."""
+    toks = [t for t in re.split(r"[_\-:\s]+", item.casefold()) if t]
+    for i in range(len(toks)):
+        for j in range(i + 1, len(toks) + 1):
+            joined = "_".join(toks[i:j])
+            if joined in MAJOR_TOKENS:
+                return joined
+    return None
+
+
+def _ag_non_major(items) -> tuple:
+    """Non-major ingredient names: materialized once, Unicode-hygienic, and free of canonical
+    major-allergen category or tree-nut species tokens. Exact tokens only: derivatives such as
+    ``sodium_caseinate`` or ``tahini``, Seafood List species and § 321(qq)(2) exemptions are not
+    resolved here (trusted BOM / COA inputs)."""
+    xs = _ag_seq(items, "non_major_ingredients")
+    for x in xs:
+        _text_ok(x, "non_major_ingredient")
+        hit = _non_major_token_hit(x)
+        if hit is not None:
+            raise ValueError(f"non_major_ingredient {x!r} names major allergen token {hit!r}")
+    return xs
+
+
+def _validate_cleaning(c) -> tuple:
+    """A cleaning action: ``("none",)``, ``("dry_brush",)``, ``("dedicated",)`` or
+    ``("wet_wash", cleared_tuple, swab_below_lod_bool)``."""
+    if not isinstance(c, tuple) or not c:
+        raise ValueError("cleaning action must be a non-empty tuple")
+    if c in (("none",), ("dry_brush",), ("dedicated",)):
+        return c
+    if len(c) == 3 and c[0] == "wet_wash":
+        if not isinstance(c[1], tuple):
+            raise ValueError("wet_wash cleared set must be a tuple")
+        _ag_allergens(c[1], "cleared")
+        if not isinstance(c[2], bool):
+            raise ValueError("wet_wash swab_below_lod must be bool")
+        return c
+    raise ValueError(f"bad cleaning action {c!r}")
+
+
 def trim_name(n: str) -> str:
     """Lean ``allergenTrimName``: ASCII space, tab, CR, LF only."""
     return n.strip(" \t\r\n")
@@ -178,6 +247,16 @@ class SKU:
     free_from: tuple
     unknown: bool
 
+    def __post_init__(self):
+        _text_ok(self.sku_id, "sku_id")
+        _text_ok(self.name, "sku_name")
+        if not isinstance(self.unknown, bool):
+            raise ValueError("unknown must be bool")
+        object.__setattr__(self, "direct", _ag_allergens(self.direct, "direct"))
+        object.__setattr__(self, "supplier_cc", _ag_allergens(self.supplier_cc, "supplier_cc"))
+        object.__setattr__(self, "free_from", _ag_allergens(self.free_from, "free_from"))
+        object.__setattr__(self, "non_major", _ag_non_major(self.non_major))
+
 
 @dataclass(frozen=True)
 class Run:
@@ -193,6 +272,68 @@ class Run:
     parents: tuple
     rank: int
 
+    def __post_init__(self):
+        _ag_int(self.run_id, "run_id")
+        _text_ok(self.line, "line")
+        _ag_int(self.position, "position")
+        _ag_int(self.rank, "rank")
+        _check_sku(self.sku)
+        object.__setattr__(self, "label", _ag_allergens(self.label, "label"))
+        object.__setattr__(self, "pal", _ag_allergens(self.pal, "pal"))
+        _validate_cleaning(self.cleaning)
+        object.__setattr__(self, "parents", tuple(
+            _ag_int(p, "parent") for p in _ag_seq(self.parents, "parents")))
+
+
+def _check_sku(s) -> SKU:
+    """Boundary re-check of an SKU (also catches records built with ``object.__new__``)."""
+    if not isinstance(s, SKU):
+        raise ValueError("sku must be an SKU")
+    try:
+        fields = (s.sku_id, s.name, s.direct, s.supplier_cc, s.non_major, s.free_from, s.unknown)
+    except AttributeError:
+        raise ValueError("SKU has unset fields") from None
+    sid, name, direct, cc, nm, ff, unk = fields
+    _text_ok(sid, "sku_id")
+    _text_ok(name, "sku_name")
+    if not isinstance(unk, bool):
+        raise ValueError("unknown must be bool")
+    for v, label in ((direct, "direct"), (cc, "supplier_cc"), (ff, "free_from")):
+        if not isinstance(v, tuple):
+            raise ValueError(f"{label} must be a tuple")
+        _ag_allergens(v, label)
+    if not isinstance(nm, tuple):
+        raise ValueError("non_major must be a tuple")
+    _ag_non_major(nm)
+    return s
+
+
+def _check_run(r) -> Run:
+    """Boundary re-check of a Run (also catches records built with ``object.__new__``)."""
+    if not isinstance(r, Run):
+        raise ValueError("runs must contain Run records")
+    try:
+        fields = (r.run_id, r.line, r.position, r.sku, r.label, r.pal, r.cleaning, r.parents,
+                  r.rank)
+    except AttributeError:
+        raise ValueError("Run has unset fields") from None
+    rid, line, pos, sku, label, pal, cleaning, parents, rank = fields
+    _ag_int(rid, "run_id")
+    _text_ok(line, "line")
+    _ag_int(pos, "position")
+    _ag_int(rank, "rank")
+    _check_sku(sku)
+    for v, lab in ((label, "label"), (pal, "pal")):
+        if not isinstance(v, tuple):
+            raise ValueError(f"{lab} must be a tuple")
+        _ag_allergens(v, lab)
+    _validate_cleaning(cleaning)
+    if not isinstance(parents, tuple):
+        raise ValueError("parents must be a tuple")
+    for p in parents:
+        _ag_int(p, "parent")
+    return r
+
 
 NONE = ("none",)
 DRY_BRUSH = ("dry_brush",)
@@ -202,31 +343,20 @@ DEDICATED = ("dedicated",)
 def wet_wash(cleared, swab_below_lod: bool) -> tuple:
     if not isinstance(swab_below_lod, bool):
         raise ValueError("swab_below_lod must be bool")
-    return ("wet_wash", _ag_allergens(cleared, "cleared"), swab_below_lod)
+    return _validate_cleaning(("wet_wash", _ag_allergens(cleared, "cleared"), swab_below_lod))
 
 
 def make_sku(sku_id, name, direct, supplier_cc=(), non_major=(), free_from=(),
              unknown=False) -> SKU:
-    if not isinstance(unknown, bool):
-        raise ValueError("unknown must be bool")
-    return SKU(_text_ok(sku_id, "sku_id"), _text_ok(name, "sku_name"),
-               _ag_allergens(direct, "direct"), _ag_allergens(supplier_cc, "supplier_cc"),
-               tuple(_text_ok(x, "non_major_ingredient") for x in _ag_seq(non_major)),
-               _ag_allergens(free_from, "free_from"), unknown)
+    return SKU(sku_id, name, direct, supplier_cc, non_major, free_from, unknown)
 
 
 def make_run(run_id, line, position, sku, cleaning=NONE, *, label=None, pal=(), parents=(),
              rank=0) -> Run:
-    if not isinstance(sku, SKU):
-        raise ValueError("sku must be an SKU")
-    if not isinstance(cleaning, tuple) or not cleaning or cleaning[0] not in (
-            "none", "dry_brush", "wet_wash", "dedicated"):
-        raise ValueError("bad cleaning action")
-    lab = sku.direct if label is None else _ag_allergens(label, "label")
-    return Run(_ag_int(run_id, "run_id"), _text_ok(line, "line"), _ag_int(position, "position"),
-               sku, lab, _ag_allergens(pal, "pal"), cleaning,
-               tuple(_ag_int(p, "parent") for p in _ag_seq(parents, "parents")),
-               _ag_int(rank, "rank"))
+    _check_sku(sku)
+    _validate_cleaning(cleaning)
+    lab = sku.direct if label is None else label
+    return Run(run_id, line, position, sku, lab, pal, cleaning, parents, rank)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -264,9 +394,7 @@ def parse_allergen_csv_text(text: str) -> tuple:
                            (ff, "free_from_claims")):
             if len(set(seq)) != len(seq):
                 raise ValueError(f"duplicate allergen in {label} of {row['sku_id']!r}")
-        non_major = _split(row["non_major_ingredients"])
-        for ing in non_major:
-            _text_ok(ing, "non_major_ingredient")
+        non_major = _ag_non_major(_split(row["non_major_ingredients"]))
         skus.append(make_sku(row["sku_id"], row["sku_name"], direct, cc, non_major, ff))
     if not skus:
         raise ValueError("no SKUs")
@@ -318,12 +446,19 @@ FROZEN_ALLERGEN_SKUS = (
 def _runs(runs) -> tuple:
     rs = _ag_seq(runs, "runs")
     for r in rs:
-        if not isinstance(r, Run):
-            raise ValueError("runs must contain Run records")
+        _check_run(r)
     return rs
 
 
+def _skus(skus) -> tuple:
+    ss = _ag_seq(skus, "skus")
+    for s in ss:
+        _check_sku(s)
+    return ss
+
+
 def is_effective_wash(c) -> bool:
+    _validate_cleaning(c)
     return c[0] == "wet_wash" and c[2] is True
 
 
@@ -346,15 +481,32 @@ def lookup_run(runs, rid):
     return None
 
 
+def ordered_unique(xs) -> tuple:
+    return tuple(dict.fromkeys(xs))
+
+
 def closure_aux(runs, sel, n, r) -> tuple:
-    if n == 0:
-        return tuple(sel(r))
-    out = list(sel(r))
-    for pid in r.parents:
-        p = lookup_run(runs, pid)
-        if p is not None:
-            out.extend(closure_aux(runs, sel, n - 1, p))
-    return tuple(out)
+    """Lean ``closureAux`` with fuel ``n``, memoized on (parent id, remaining fuel) and
+    de-duplicated (set-equal to the Lean list), so diamond and duplicate-parent DAGs stay
+    linear instead of doubling per level (P9-G02)."""
+    index = {}
+    for x in runs:
+        index.setdefault(x.run_id, x)
+    memo = {}
+
+    def go(x, k):
+        if k == 0:
+            return ordered_unique(sel(x))
+        out = list(sel(x))
+        for pid in x.parents:
+            key = (pid, k - 1)
+            if key not in memo:
+                p = index.get(pid)
+                memo[key] = go(p, k - 1) if p is not None else ()
+            out.extend(memo[key])
+        return ordered_unique(out)
+
+    return go(r, n)
 
 
 def effective_direct(runs, r):
@@ -375,9 +527,21 @@ def check_rework_graph_valid(runs) -> bool:
     if len(set(ids)) != len(ids):
         return False
     for r in runs:
+        if len(set(r.parents)) != len(r.parents):
+            return False
         for pid in r.parents:
             p = lookup_run(runs, pid)
             if p is None or not p.rank < r.rank:
+                return False
+    return True
+
+
+def check_same_line_rework_causal(runs) -> bool:
+    runs = _runs(runs)
+    for r in runs:
+        for pid in r.parents:
+            p = lookup_run(runs, pid)
+            if p is not None and p.line == r.line and not p.position < r.position:
                 return False
     return True
 
@@ -394,32 +558,66 @@ def set_eq(xs, ys) -> bool:
     return subset(xs, ys) and subset(ys, xs)
 
 
-EMPTY_STATE = ((), (), False)
+# Line state: (unmitigated residue, possible cross-contact residue, below-LOD history,
+# exposed unknown), as Lean ``LineState``.
+EMPTY_STATE = ((), (), (), False)
 
 
-def step_cleaning(st, act):
-    res, below, unk = st
-    if is_effective_wash(act):
-        cleared = act[1]
-        return (tuple(a for a in res if a not in cleared),
-                below + tuple(a for a in res if a in cleared), unk)
+def _ag_state(st) -> tuple:
+    if not isinstance(st, tuple) or len(st) != 4 or not isinstance(st[3], bool):
+        raise ValueError("line state must be (residue, possible_cc, below_lod, exposed_unknown)")
+    for v, label in zip(st[:3], ("residue", "possible_cc", "below_lod")):
+        if not isinstance(v, tuple):
+            raise ValueError(f"{label} must be a tuple")
+        _ag_allergens(v, label)
     return st
 
 
+def step_cleaning(st, act):
+    res, poss, below, unk = st
+    if is_effective_wash(act):
+        cleared = act[1]
+        return (tuple(a for a in res if a not in cleared),
+                tuple(a for a in poss if a not in cleared),
+                below + tuple(a for a in res if a in cleared)
+                + tuple(a for a in poss if a in cleared), unk)
+    return st
+
+
+def check_label_consistent(runs, r) -> bool:
+    eff = effective_direct(runs, r)
+    return (disjoint(r.sku.free_from, r.label + r.pal) and disjoint(r.pal, eff)
+            and subset(effective_supplier_cc(runs, r), r.pal))
+
+
+def check_cross_contact_safe(runs, st, r) -> bool:
+    """Independent of ``r.label`` and ``r.pal``."""
+    res, poss, below, unk = st
+    eff = effective_direct(runs, r)
+    return (not effective_unknown(runs, r) and not unk and subset(res, eff)
+            and disjoint(r.sku.free_from,
+                         eff + effective_supplier_cc(runs, r) + res + poss + below))
+
+
 def check_run_compliant(runs, st, r) -> bool:
-    res, below, unk = st
+    res, poss, below, unk = st
     eff = effective_direct(runs, r)
     return (not effective_unknown(runs, r) and not unk and subset(eff, r.label)
             and subset(res, eff)
-            and disjoint(r.sku.free_from, eff + effective_supplier_cc(runs, r) + res + below))
+            and disjoint(r.sku.free_from,
+                         eff + effective_supplier_cc(runs, r) + res + poss + below)
+            and subset(poss, r.pal)
+            and check_label_consistent(runs, r))
 
 
 def after_run(runs, st, r):
-    res, below, unk = st
-    return (res + effective_direct(runs, r), below, unk or effective_unknown(runs, r))
+    res, poss, below, unk = st
+    return (res + effective_direct(runs, r), poss + effective_supplier_cc(runs, r), below,
+            unk or effective_unknown(runs, r))
 
 
 def check_line_from(runs, st, xs) -> bool:
+    runs, st, xs = _runs(runs), _ag_state(st), _runs(xs)
     for r in xs:
         st1 = step_cleaning(st, r.cleaning)
         if not check_run_compliant(runs, st1, r):
@@ -436,11 +634,29 @@ def check_positions_increasing(xs) -> bool:
     return all(a.position < b.position for a, b in zip(xs, xs[1:]))
 
 
+def final_line_state(runs, st0, xs):
+    """Lean ``finalLineState``: the line state at the end of a shift."""
+    runs, xs, st = _runs(runs), _runs(xs), _ag_state(st0)
+    for r in xs:
+        st = after_run(runs, step_cleaning(st, r.cleaning), r)
+    return st
+
+
 def check_schedule_inputs_valid(runs) -> bool:
     runs = _runs(runs)
     return (check_rework_graph_valid(runs)
             and all(not effective_unknown(runs, r) for r in runs)
-            and all(check_positions_increasing(line_runs(runs, r.line)) for r in runs))
+            and all(check_positions_increasing(line_runs(runs, r.line)) for r in runs)
+            and check_same_line_rework_causal(runs))
+
+
+def evaluate_line_schedule_from(runs, st0, ln) -> str:
+    """Lean ``evaluateLineScheduleFrom``: one line from an explicit start state."""
+    runs, st0 = _runs(runs), _ag_state(st0)
+    _text_ok(ln, "line")
+    if not check_schedule_inputs_valid(runs):
+        return "invalid"
+    return "verified" if check_line_from(runs, st0, line_runs(runs, ln)) else "indeterminate"
 
 
 def check_schedule_safe(runs) -> bool:
@@ -470,16 +686,24 @@ def check_antichain(K) -> bool:
 
 
 def check_antichain_covered(runs, K) -> bool:
+    runs = _runs(runs)
+    K = _ag_seq(K, "antichain")
     return all(any(set_eq(s, effective_direct(runs, r)) for r in runs) for s in K)
+
+
+def check_single_line(runs) -> bool:
+    runs = _runs(runs)
+    return all(r.line == runs[0].line for r in runs[1:])
 
 
 def evaluate_schedule_with_antichain(max_washes, runs, K) -> str:
     max_washes = _ag_int(max_washes, "max_washes")
     runs = _runs(runs)
     K = tuple(_ag_allergens(s, "antichain set") for s in _ag_seq(K, "antichain"))
-    if not check_schedule_inputs_valid(runs):
+    if not check_schedule_inputs_valid(runs) or not check_single_line(runs) \
+            or not check_antichain(K):
         return "invalid"
-    if check_antichain(K) and check_antichain_covered(runs, K) and max_washes + 1 < len(K):
+    if check_antichain_covered(runs, K) and max_washes + 1 < len(K):
         return "infeasible"
     if check_schedule_safe(runs) and changeover_wash_count(runs) <= max_washes:
         return "verified"
@@ -502,24 +726,42 @@ def check_nine_bit_line(xs) -> bool:
 
 
 def run_state_before(runs, r):
+    """Line state just before the run equal (whole record, P9-G01) to ``r``; None if absent."""
+    runs, r = _runs(runs), _check_run(r)
     st = EMPTY_STATE
     for x in line_runs(runs, r.line):
         st1 = step_cleaning(st, x.cleaning)
-        if x.run_id == r.run_id:
+        if x == r:
             return st1
         st = after_run(runs, st1, x)
     return None
 
 
 def check_strict_dedicated_free(runs, r) -> bool:
-    st = run_state_before(_runs(runs), r)
-    return st is not None and st[0] == () and st[1] == () and not st[2]
+    runs, r = _runs(runs), _check_run(r)
+    if not (check_schedule_inputs_valid(runs)
+            and check_line_from(runs, EMPTY_STATE, line_runs(runs, r.line))):
+        return False
+    st = run_state_before(runs, r)
+    return st is not None and st[0] == () and st[1] == () and st[2] == () and not st[3]
 
 
 def check_strict_dedicated_safe(runs) -> bool:
     runs = _runs(runs)
     return check_schedule_safe(runs) and all(
         check_strict_dedicated_free(runs, r) for r in runs if r.cleaning == DEDICATED)
+
+
+def check_line_b_allergen_free(runs) -> bool:
+    """Internal policy (P9-05): Line_B runs have no effective direct or supplier CC."""
+    runs = _runs(runs)
+    return all(r.line != "Line_B" or (effective_direct(runs, r) == ()
+                                      and effective_supplier_cc(runs, r) == ()) for r in runs)
+
+
+def check_covers_catalog(catalog, runs) -> bool:
+    catalog, runs = _skus(catalog), _runs(runs)
+    return all(any(r.sku == s for r in runs) for s in catalog)
 
 
 DESIGNATED_LINES = ("Line_A", "Line_B")
@@ -534,18 +776,36 @@ def check_designated_inputs(runs) -> bool:
             and all(not r.sku.unknown for r in runs) and check_schedule_inputs_valid(runs))
 
 
+def check_designated_plant_schedule(runs) -> bool:
+    runs = _runs(runs)
+    return (check_designated_inputs(runs) and check_strict_dedicated_safe(runs)
+            and check_line_b_allergen_free(runs))
+
+
 def evaluate_designated_plant_schedule(runs) -> str:
     runs = _runs(runs)
     if not check_designated_inputs(runs):
         return "invalid"
-    return "verified" if check_schedule_safe(runs) else "indeterminate"
+    return ("verified" if check_strict_dedicated_safe(runs) and check_line_b_allergen_free(runs)
+            else "indeterminate")
+
+
+def check_is_frozen_catalog(skus) -> bool:
+    return _skus(skus) == FROZEN_ALLERGEN_SKUS
+
+
+def check_frozen_allergen_schedule(runs) -> bool:
+    runs = _runs(runs)
+    return check_designated_plant_schedule(runs) and all(
+        r.sku in FROZEN_ALLERGEN_SKUS for r in runs)
 
 
 def evaluate_frozen_allergen_schedule(runs) -> str:
     runs = _runs(runs)
     if not (check_designated_inputs(runs) and all(r.sku in FROZEN_ALLERGEN_SKUS for r in runs)):
         return "invalid"
-    return "verified" if check_schedule_safe(runs) else "indeterminate"
+    return ("verified" if check_strict_dedicated_safe(runs) and check_line_b_allergen_free(runs)
+            else "indeterminate")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -603,6 +863,7 @@ def min_chain_cover(skus) -> tuple:
 def greedy_wash_schedule(order, line="Line_A") -> tuple:
     """Runs in the given SKU order; before a run, a passing wet wash clears exactly the residue
     that the run does not contain (and nothing when the residue already fits)."""
+    order = _skus(order)
     runs, residue = [], ()
     for pos, s in enumerate(order):
         cleaning = NONE
@@ -621,7 +882,7 @@ def optimal_single_line_schedule(skus, line="Line_A"):
     minus one) is met, so a returned schedule with that many washes is optimal. A minimum chain
     cover alone is not enough: free-from claims are checked against below-LOD history, so some
     chain orders are unsafe."""
-    skus = _ag_seq(skus, "skus")
+    skus = _skus(skus)
     if len(skus) > 8:
         raise ValueError("optimal_single_line_schedule: too many SKUs for exhaustive search")
     bound = max(len(max_antichain(skus)) - 1, 0)
@@ -641,19 +902,29 @@ def optimal_single_line_schedule(skus, line="Line_A"):
 # ---------------------------------------------------------------------------------------------
 
 def sku_map(skus) -> MappingProxyType:
-    return MappingProxyType({s.sku_id: s for s in skus})
+    return MappingProxyType({s.sku_id: s for s in _skus(skus)})
 
 
 def seq_runs(skus, plan, line="Line_A", start=0):
     """``plan``: iterable of (sku_id, cleaning)."""
     m = sku_map(skus)
-    return tuple(make_run(start + i, line, i, m[sid], c) for i, (sid, c) in enumerate(plan))
+    return tuple(make_run(start + i, line, i, m[sid], c)
+                 for i, (sid, c) in enumerate(_ag_seq(plan, "plan")))
 
 
 W = "tree_nut:walnut"
 
 
+def _benchmark_catalog(skus) -> tuple:
+    """Materialize once; the benchmarks need exactly SKU0..SKU6 in order."""
+    skus = _skus(skus)
+    if len(skus) != 7 or tuple(s.sku_id for s in skus) != tuple(f"SKU{i}" for i in range(7)):
+        raise ValueError("Phase 9 benchmarks need exactly SKU0..SKU6 in order")
+    return skus
+
+
 def benchmarks(skus) -> MappingProxyType:
+    skus = _benchmark_catalog(skus)
     m = sku_map(skus)
     d = {}
     d["b1"] = seq_runs(skus, [(s, NONE) for s in ("SKU0", "SKU1", "SKU2", "SKU4", "SKU5")])
@@ -697,7 +968,10 @@ def benchmarks(skus) -> MappingProxyType:
 
 
 def verify_benchmarks(skus) -> MappingProxyType:
-    """Every Phase 9 benchmark, re-checked in the mirror. Raises AssertionError on any miss."""
+    """Every Phase 9 benchmark, re-checked in the mirror. Raises AssertionError on any miss.
+    Tier 3 (frozen catalog) verdicts are required only when ``skus`` is the frozen catalog;
+    a custom catalog must instead fail Tier 3 and pass Tier 2."""
+    skus = _benchmark_catalog(skus)
     b = benchmarks(skus)
     m = sku_map(skus)
     out = {}
@@ -730,10 +1004,18 @@ def verify_benchmarks(skus) -> MappingProxyType:
     need(check_strict_dedicated_safe(ded) and check_strict_dedicated_free(ded, ded[0]), "B7 Line_B")
     milk = b["b7milk"]
     need(check_schedule_safe(milk) and not check_strict_dedicated_free(milk, milk[1])
-         and "milk" in run_state_before(milk, milk[1])[1], "B7 Line_A milk")
+         and "milk" in run_state_before(milk, milk[1])[2], "B7 Line_A milk")
     need(evaluate_schedule(b["b7walnut"]) == "indeterminate", "B7 walnut vs tree-nut-free")
+    frozen = check_is_frozen_catalog(skus)
     for key in ("b1", "b2opt", "b3opt", "b6", "b7dedicated", "b7milk"):
-        need(evaluate_frozen_allergen_schedule(b[key]) == "verified", f"Tier 3 {key}")
+        need(evaluate_designated_plant_schedule(b[key]) == "verified", f"Tier 2 {key}")
+        pinned = frozen or all(r.sku in FROZEN_ALLERGEN_SKUS for r in b[key])
+        need(evaluate_frozen_allergen_schedule(b[key]) == ("verified" if pinned else "invalid"),
+             f"Tier 3 {key}")
+    if not frozen:
+        need(not all(evaluate_frozen_allergen_schedule(b[key]) == "verified"
+                     for key in ("b1", "b2opt", "b3opt", "b6", "b7dedicated", "b7milk")),
+             "a custom catalog must fail Tier 3 on some benchmark")
     # Dilworth certificates for the optimal wash counts.
     six, seven = tuple(skus[:6]), tuple(skus[:7])
     need(len(max_antichain(six)) == 2 and len(min_chain_cover(six)) == 2, "Dilworth 6")
@@ -788,6 +1070,7 @@ def lean_free_from(ff: tuple) -> str:
 
 
 def lean_sku(s: SKU) -> str:
+    _check_sku(s)
     prof = ".unknown" if s.unknown else (
         f".declared {lean_allergen_list(s.direct)} {lean_allergen_list(s.supplier_cc)}")
     nm = "[" + ", ".join(lean_str(x) for x in s.non_major) + "]"
@@ -796,6 +1079,7 @@ def lean_sku(s: SKU) -> str:
 
 
 def lean_cleaning(c) -> str:
+    _validate_cleaning(c)
     if c == NONE:
         return ".none"
     if c == DRY_BRUSH:
@@ -807,6 +1091,7 @@ def lean_cleaning(c) -> str:
 
 def lean_run(r: Run, catalog) -> str:
     """``catalog``: mapping sku_id -> (Lean name, SKU)."""
+    _check_run(r)
     entry = catalog.get(r.sku.sku_id)
     if entry is None or entry[1] != r.sku:
         raise ValueError(f"run {r.run_id} uses a SKU outside the emitted catalog")
@@ -818,7 +1103,7 @@ def lean_run(r: Run, catalog) -> str:
 
 
 def lean_runs(runs, catalog) -> str:
-    return "[\n  " + ",\n  ".join(lean_run(r, catalog) for r in runs) + "]"
+    return "[\n  " + ",\n  ".join(lean_run(r, catalog) for r in _runs(runs)) + "]"
 
 
 LEAN_TEMPLATE_P9 = r'''-- GENERATED by python/allergen_verify.py --emit-phase9 from @@provenance@@.
@@ -826,10 +1111,19 @@ LEAN_TEMPLATE_P9 = r'''-- GENERATED by python/allergen_verify.py --emit-phase9 f
 -- zero-import module `AllergenGraph.lean`. Taxonomy: 21 U.S.C. § 343(w) (FALCPA; sesame under
 -- the FASTER Act 2021) with FDA's Final Guidance, Edition 5 (Jan 2025): 12 recognized tree
 -- nuts, coconut not a major tree nut (declared by common name under 21 CFR § 101.4).
--- Line rules: 21 CFR § 117.135(c)(2)(i) cross-contact, (c)(2)(ii) labeling, (c)(3) sanitation.
--- Trusted, not proved: swab limit of detection and swab-site selection, supplier allergen COA
--- honesty, adherence to validated sanitation SOPs, clinical eliciting doses, non-U.S. allergen
--- lists. The SKU rows in data/allergen_skus.csv are synthetic benchmark specifications.
+-- Six levels, kept separate: (1) 21 U.S.C. § 343(w) direct and rework declaration; (2) 21 U.S.C.
+-- § 343(a) truthful labels (free-from, "may contain"); (3) 21 CFR § 117.135(c)(2)(i)/(ii) and
+-- (c)(3) cross-contact, labeling and sanitation controls; (4) 21 CFR § 101.4(a) ordinary
+-- ingredient names (coconut); (5) FDA Final Guidance Edition 5 (non-binding); (6) conservative
+-- internal plant policy (Line_B major-allergen-free, strict dedicated line, zero-tolerance
+-- free-from versus below-LOD history).
+-- Trusted, not proved: swab limit of detection and swab-site selection; supplier allergen COA
+-- and master BOM fidelity, including protein derivatives, FDA Seafood List species names and
+-- 21 U.S.C. § 321(qq)(2)(A)-(B) highly refined oil / petition exemptions; adherence to validated
+-- sanitation SOPs; a clean line at the start of each evaluated shift unless shifts are chained
+-- with `finalLineState`; below-LOD concentration across rework; clinical eliciting doses;
+-- non-U.S. allergen lists. The SKU rows in data/allergen_skus.csv are synthetic benchmark
+-- specifications.
 -- Free-from claims at category level ("tree_nut") cover every recognized species of that
 -- category (`categoryMembers`).
 import RobustFormulation.AllergenGraph
@@ -857,23 +1151,27 @@ def skuUnknown : AllergenSKU :=
 
 /-! ## Tier 3: frozen catalog -/
 
-/-- Tier 2 designated checks plus: every run uses an SKU of the frozen catalog `skus7`. -/
+/-- Tier 2 designated checks (strict dedicated-line semantics and the `Line_B`
+    major-allergen-free policy included) plus: every run uses an SKU of the frozen catalog
+    `skus7`. -/
 def checkFrozenAllergenSchedule (runs : List ProductionRun) : Bool :=
   checkDesignatedPlantSchedule runs && runs.all (fun r => decide (r.sku ∈ skus7))
 
 def evaluateFrozenAllergenSchedule (runs : List ProductionRun) : AllergenVerdict :=
   if !(checkDesignatedInputs runs && runs.all (fun r => decide (r.sku ∈ skus7))) then .invalid
-  else if checkScheduleSafe runs then .verified
+  else if checkStrictDedicatedSafe runs && checkLineBAllergenFree runs then .verified
   else .indeterminate
 
 theorem checkFrozenAllergenSchedule_sound {runs : List ProductionRun}
     (h : checkFrozenAllergenSchedule runs = true) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku ∈ skus7) := by
+    (∀ r ∈ runs, r.sku ∈ skus7) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) := by
   simp only [checkFrozenAllergenSchedule, Bool.and_eq_true, List.all_eq_true,
     decide_eq_true_eq] at h
   have hd := checkDesignatedPlantSchedule_sound h.1
-  exact ⟨hd.1, hd.2.1, h.2⟩
+  exact ⟨hd.1, hd.2.1, h.2, hd.2.2.2.1, hd.2.2.2.2⟩
 
 theorem evaluateFrozenAllergenSchedule_sound {runs : List ProductionRun}
     (h : evaluateFrozenAllergenSchedule runs = .verified) :
@@ -882,12 +1180,14 @@ theorem evaluateFrozenAllergenSchedule_sound {runs : List ProductionRun}
   unfold checkFrozenAllergenSchedule checkDesignatedPlantSchedule
   cases h1 : checkDesignatedInputs runs <;>
   cases h2 : runs.all (fun r => decide (r.sku ∈ skus7)) <;>
-  cases h3 : checkScheduleSafe runs <;> simp_all
+  cases h3 : (checkStrictDedicatedSafe runs && checkLineBAllergenFree runs) <;> simp_all
 
 theorem evaluateFrozenAllergenSchedule_verified_sound {runs : List ProductionRun}
     (h : evaluateFrozenAllergenSchedule runs = .verified) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku ∈ skus7) :=
+    (∀ r ∈ runs, r.sku ∈ skus7) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) :=
   checkFrozenAllergenSchedule_sound (evaluateFrozenAllergenSchedule_sound h)
 
 /-! ## B1: 5-SKU chain on `Line_A`, zero washes -/
@@ -929,7 +1229,9 @@ theorem B2_one_wash_optimal :
 def b2NineBit : List ProductionRun := @@runs_b2ninebit@@
 
 /-- A 9-bit category mask accepts `[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]` at zero washes, but
-    walnut residue then reaches the almond bar, whose label does not declare walnut. -/
+    the species-level engine rejects it: unmitigated walnut residue reaches the almond bar, a
+    cross-contact sanitation hazard under 21 CFR § 117.135(c)(2)(i)/(c)(3) (producing
+    undeclared walnut carry-over if shipped uncleaned, 21 U.S.C. § 343(a)/(w)). -/
 theorem B2_nineBit_false_zero_wash_separation :
     checkNineBitLineFrom [] b2NineBit = true ∧ changeoverWashCount b2NineBit = 0 ∧
     evaluateSchedule b2NineBit = .indeterminate ∧
@@ -966,7 +1268,10 @@ theorem B3_two_wash_optimal :
 /-! ## B4: two-hop rework recall trap -/
 
 /-- Run 0 (SKU5, with sesame) is reworked into run 1 (SKU4, label adds soybean and sesame),
-    which is reworked into run 2 (SKU2, label omits sesame). -/
+    which is reworked into run 2 (SKU2, label omits sesame). This historical witness violates
+    two rules at once: rule (ii), undeclared sesame (and soybean) carried into run 2, and rule
+    (iii), the sesame-free claims of SKU4 (run 1) and SKU2 (run 2) contradict the sesame they
+    carry. `Phase9Gate3.b4IsolatedFail` / `b4IsolatedPass` isolate rule (ii). -/
 def b4Runs : List ProductionRun := @@runs_b4@@
 
 theorem B4_two_hop_reachable : ReworkReachable b4Runs 0 2 :=

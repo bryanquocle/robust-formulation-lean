@@ -3,10 +3,19 @@
 -- zero-import module `AllergenGraph.lean`. Taxonomy: 21 U.S.C. § 343(w) (FALCPA; sesame under
 -- the FASTER Act 2021) with FDA's Final Guidance, Edition 5 (Jan 2025): 12 recognized tree
 -- nuts, coconut not a major tree nut (declared by common name under 21 CFR § 101.4).
--- Line rules: 21 CFR § 117.135(c)(2)(i) cross-contact, (c)(2)(ii) labeling, (c)(3) sanitation.
--- Trusted, not proved: swab limit of detection and swab-site selection, supplier allergen COA
--- honesty, adherence to validated sanitation SOPs, clinical eliciting doses, non-U.S. allergen
--- lists. The SKU rows in data/allergen_skus.csv are synthetic benchmark specifications.
+-- Six levels, kept separate: (1) 21 U.S.C. § 343(w) direct and rework declaration; (2) 21 U.S.C.
+-- § 343(a) truthful labels (free-from, "may contain"); (3) 21 CFR § 117.135(c)(2)(i)/(ii) and
+-- (c)(3) cross-contact, labeling and sanitation controls; (4) 21 CFR § 101.4(a) ordinary
+-- ingredient names (coconut); (5) FDA Final Guidance Edition 5 (non-binding); (6) conservative
+-- internal plant policy (Line_B major-allergen-free, strict dedicated line, zero-tolerance
+-- free-from versus below-LOD history).
+-- Trusted, not proved: swab limit of detection and swab-site selection; supplier allergen COA
+-- and master BOM fidelity, including protein derivatives, FDA Seafood List species names and
+-- 21 U.S.C. § 321(qq)(2)(A)-(B) highly refined oil / petition exemptions; adherence to validated
+-- sanitation SOPs; a clean line at the start of each evaluated shift unless shifts are chained
+-- with `finalLineState`; below-LOD concentration across rework; clinical eliciting doses;
+-- non-U.S. allergen lists. The SKU rows in data/allergen_skus.csv are synthetic benchmark
+-- specifications.
 -- Free-from claims at category level ("tree_nut") cover every recognized species of that
 -- category (`categoryMembers`).
 import RobustFormulation.AllergenGraph
@@ -76,23 +85,27 @@ def skuUnknown : AllergenSKU :=
 
 /-! ## Tier 3: frozen catalog -/
 
-/-- Tier 2 designated checks plus: every run uses an SKU of the frozen catalog `skus7`. -/
+/-- Tier 2 designated checks (strict dedicated-line semantics and the `Line_B`
+    major-allergen-free policy included) plus: every run uses an SKU of the frozen catalog
+    `skus7`. -/
 def checkFrozenAllergenSchedule (runs : List ProductionRun) : Bool :=
   checkDesignatedPlantSchedule runs && runs.all (fun r => decide (r.sku ∈ skus7))
 
 def evaluateFrozenAllergenSchedule (runs : List ProductionRun) : AllergenVerdict :=
   if !(checkDesignatedInputs runs && runs.all (fun r => decide (r.sku ∈ skus7))) then .invalid
-  else if checkScheduleSafe runs then .verified
+  else if checkStrictDedicatedSafe runs && checkLineBAllergenFree runs then .verified
   else .indeterminate
 
 theorem checkFrozenAllergenSchedule_sound {runs : List ProductionRun}
     (h : checkFrozenAllergenSchedule runs = true) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku ∈ skus7) := by
+    (∀ r ∈ runs, r.sku ∈ skus7) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) := by
   simp only [checkFrozenAllergenSchedule, Bool.and_eq_true, List.all_eq_true,
     decide_eq_true_eq] at h
   have hd := checkDesignatedPlantSchedule_sound h.1
-  exact ⟨hd.1, hd.2.1, h.2⟩
+  exact ⟨hd.1, hd.2.1, h.2, hd.2.2.2.1, hd.2.2.2.2⟩
 
 theorem evaluateFrozenAllergenSchedule_sound {runs : List ProductionRun}
     (h : evaluateFrozenAllergenSchedule runs = .verified) :
@@ -101,12 +114,14 @@ theorem evaluateFrozenAllergenSchedule_sound {runs : List ProductionRun}
   unfold checkFrozenAllergenSchedule checkDesignatedPlantSchedule
   cases h1 : checkDesignatedInputs runs <;>
   cases h2 : runs.all (fun r => decide (r.sku ∈ skus7)) <;>
-  cases h3 : checkScheduleSafe runs <;> simp_all
+  cases h3 : (checkStrictDedicatedSafe runs && checkLineBAllergenFree runs) <;> simp_all
 
 theorem evaluateFrozenAllergenSchedule_verified_sound {runs : List ProductionRun}
     (h : evaluateFrozenAllergenSchedule runs = .verified) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku ∈ skus7) :=
+    (∀ r ∈ runs, r.sku ∈ skus7) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) :=
   checkFrozenAllergenSchedule_sound (evaluateFrozenAllergenSchedule_sound h)
 
 /-! ## B1: 5-SKU chain on `Line_A`, zero washes -/
@@ -171,7 +186,9 @@ def b2NineBit : List ProductionRun := [
   ⟨5, "Line_A", 5, sku5, (skuDirect sku5), [], .none, [], 0⟩]
 
 /-- A 9-bit category mask accepts `[SKU0, SKU1, SKU3, SKU2, SKU4, SKU5]` at zero washes, but
-    walnut residue then reaches the almond bar, whose label does not declare walnut. -/
+    the species-level engine rejects it: unmitigated walnut residue reaches the almond bar, a
+    cross-contact sanitation hazard under 21 CFR § 117.135(c)(2)(i)/(c)(3) (producing
+    undeclared walnut carry-over if shipped uncleaned, 21 U.S.C. § 343(a)/(w)). -/
 theorem B2_nineBit_false_zero_wash_separation :
     checkNineBitLineFrom [] b2NineBit = true ∧ changeoverWashCount b2NineBit = 0 ∧
     evaluateSchedule b2NineBit = .indeterminate ∧
@@ -222,7 +239,10 @@ theorem B3_two_wash_optimal :
 /-! ## B4: two-hop rework recall trap -/
 
 /-- Run 0 (SKU5, with sesame) is reworked into run 1 (SKU4, label adds soybean and sesame),
-    which is reworked into run 2 (SKU2, label omits sesame). -/
+    which is reworked into run 2 (SKU2, label omits sesame). This historical witness violates
+    two rules at once: rule (ii), undeclared sesame (and soybean) carried into run 2, and rule
+    (iii), the sesame-free claims of SKU4 (run 1) and SKU2 (run 2) contradict the sesame they
+    carry. `Phase9Gate3.b4IsolatedFail` / `b4IsolatedPass` isolate rule (ii). -/
 def b4Runs : List ProductionRun := [
   ⟨0, "Line_A", 0, sku5, (skuDirect sku5), [], .none, [], 0⟩,
   ⟨1, "Line_A", 1, sku4, [.milk, (.treeNut .almond), .peanut, .soybean, .sesame], [], .none, [0], 1⟩,

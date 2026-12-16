@@ -18,10 +18,31 @@ What is modeled:
   satisfies cross-contact control.
 * A Dilworth-style antichain lower bound on changeover washes for any single-line schedule.
 
-Trusted, not proved (outside the kernel): the analytical swab LOD and swab-site selection,
-supplier allergen COA honesty, shop-floor adherence to validated sanitation SOPs, clinical
-eliciting doses (ED01 / ED05), and non-U.S. allergen lists (EU-14, sulfites, gluten).
-Benchmark data in `data/allergen_skus.csv` are synthetic specifications.
+Six legal and epistemic levels, kept separate (Gate 3):
+1. 21 U.S.C. § 343(w): major allergens used as direct ingredients, including those carried in
+   by rework, are declared (rule (ii), `effectiveDirect ⊆ declaredLabel`).
+2. 21 U.S.C. § 343(a): labels are truthful; a free-from claim never contradicts the label, the
+   "may contain" statement or any present or possible allergen, and "may contain" never names
+   an actual ingredient (`LabelConsistent`, rule (iii)).
+3. 21 CFR § 117.135(c)(2)(i)/(ii) and (c)(3): preventive allergen cross-contact, labeling and
+   sanitation controls (`checkCrossContactSafe`, `stepCleaning`, `validatedWetWash`).
+4. 21 CFR § 101.4(a): ordinary ingredient naming for non-major allergenic ingredients such as
+   coconut (`nonMajorIngredients`, opaque strings in Lean).
+5. FDA Final Guidance, Edition 5 (Jan 2025), non-binding: the 12 recognized tree nuts, coconut
+   excluded, and precautionary labeling as voluntary and no substitute for controls.
+6. Conservative internal plant policy, stricter than the law: `Line_B` is major-allergen-free
+   (`checkLineBAllergenFree`), a dedicated line has no below-LOD history
+   (`checkStrictDedicatedFree`), and free-from claims have zero tolerance for below-LOD history.
+
+Trusted, not proved (outside the kernel): the analytical swab LOD and swab-site selection;
+supplier allergen COA and master BOM fidelity, including protein derivatives (caseinate, whey,
+tahini), FDA Seafood List species names, and the 21 U.S.C. § 321(qq)(2)(A)–(B) highly refined
+oil and petition/notification exemptions; shop-floor adherence to validated sanitation SOPs; a
+physically clean line at the start of each evaluated shift (`emptyLineState`) unless shifts are
+chained with `finalLineState` / `evaluateScheduleFrom`; batch dilution and below-LOD
+concentration across rework generations; clinical eliciting doses (ED01 / ED05); and non-U.S.
+allergen lists (EU-14, sulfites, gluten). Benchmark data in `data/allergen_skus.csv` are
+synthetic specifications.
 
 Implementation note: the inductive types derive `DecidableEq` only. A separately derived `BEq`
 is not `LawfulBEq`, which blocks the core `Decidable (a ∈ l)` instance; `==` is still available
@@ -209,26 +230,41 @@ def isEffectiveWash : CleaningAction → Bool
   | .validatedWetWash _ true => true
   | _ => false
 
-/-- Equipment line state: residue not yet mitigated, allergens washed to below LOD (history is
-    never erased), and whether an `.unknown` lot ever ran. -/
+/-- Equipment line state:
+    * `unmitigatedResidue`: effective direct allergens of earlier runs not yet washed off;
+    * `possibleCrossContactResidue`: supplier-declared possible cross-contact (`supplierCC`) of
+      earlier runs not yet washed off. It is never promoted into a run's direct allergens; it
+      bars free-from claims and must be disclosed by precautionary labeling (P9-06);
+    * `belowLODHistory`: allergens washed to below the swab limit of detection (never erased);
+    * `exposedUnknown`: whether an `.unknown` lot ever ran. -/
 structure LineState where
   unmitigatedResidue : List Allergen
+  possibleCrossContactResidue : List Allergen
   belowLODHistory : List Allergen
   exposedUnknown : Bool
   deriving Repr, DecidableEq
 
-def emptyLineState : LineState := ⟨[], [], false⟩
+/-- Clean-start state. A schedule evaluated from `emptyLineState` assumes the line starts the
+    shift verified clean (a trusted premise); chain shifts with `finalLineState` and
+    `line_concat_iff_continue` instead. -/
+def emptyLineState : LineState := ⟨[], [], [], false⟩
+
+/-- SPEC name for the clean-start state. -/
+abbrev LineState.empty : LineState := emptyLineState
 
 /-- Effect of a changeover action. Dry brushing, a failed swab, `.none` and `.dedicatedLine`
     clear nothing; a passing validated wet wash moves the cleared allergens from
-    `unmitigatedResidue` into `belowLODHistory` (below LOD, not absent). -/
+    `unmitigatedResidue` and `possibleCrossContactResidue` into `belowLODHistory` (below LOD,
+    not absent). -/
 def stepCleaning (st : LineState) : CleaningAction → LineState
   | .validatedWetWash cleared true =>
       { st with
         unmitigatedResidue := setDiff st.unmitigatedResidue cleared
+        possibleCrossContactResidue := setDiff st.possibleCrossContactResidue cleared
         belowLODHistory :=
           setUnion st.belowLODHistory
-            (st.unmitigatedResidue.filter (fun a => decide (a ∈ cleared))) }
+            (st.unmitigatedResidue.filter (fun a => decide (a ∈ cleared)) ++
+             st.possibleCrossContactResidue.filter (fun a => decide (a ∈ cleared))) }
   | _ => st
 
 theorem stepCleaning_of_not_wash (st : LineState) (act : CleaningAction)
@@ -241,6 +277,18 @@ theorem dryBrush_preserves_residue (st : LineState) : stepCleaning st .dryBrush 
 
 theorem failed_swab_preserves_residue (st : LineState) (cleared : List Allergen) :
     stepCleaning st (.validatedWetWash cleared false) = st := rfl
+
+/-- Dry brushing leaves possible supplier cross-contact on the equipment. -/
+theorem dryBrush_preserves_possible_cc (st : LineState) :
+    (stepCleaning st .dryBrush).possibleCrossContactResidue = st.possibleCrossContactResidue :=
+  rfl
+
+/-- A passing wet wash moves cleared possible cross-contact into below-LOD history. -/
+theorem wetWash_moves_possible_cc (st : LineState) (cleared : List Allergen) (a : Allergen)
+    (hp : a ∈ st.possibleCrossContactResidue) (hc : a ∈ cleared) :
+    a ∈ (stepCleaning st (.validatedWetWash cleared true)).belowLODHistory ∧
+    a ∉ (stepCleaning st (.validatedWetWash cleared true)).possibleCrossContactResidue := by
+  simp [stepCleaning, setUnion, setDiff, hp, hc]
 
 /-- A passing wet wash records a cleared residue allergen as below LOD, not as never exposed. -/
 theorem belowLOD_not_neverExposed (st : LineState) (cleared : List Allergen) (a : Allergen)
@@ -360,12 +408,14 @@ theorem closureAux_mono {β : Type} (runs : List ProductionRun) (sel : Productio
   | refl => exact hb
   | step _ ih => exact closureAux_mono_succ runs sel _ r b ih
 
-/-- `(iv)` of SPEC §13.1: distinct run ids and every rework parent resolves to a run of strictly
-    smaller topological rank (which makes the rework relation acyclic). -/
+/-- `(iv)` of SPEC §13.1: distinct run ids, every rework parent resolves to a run of strictly
+    smaller topological rank (which makes the rework relation acyclic), and no run lists the same
+    parent twice (P9-G02: duplicate parents would double the closure at every level). -/
 def ReworkGraphValid (runs : List ProductionRun) : Prop :=
   (runs.map (·.runId)).Nodup ∧
-  ∀ r ∈ runs, ∀ pid ∈ r.reworkParents,
-    ∃ p, lookupRun runs pid = some p ∧ p.topoRank < r.topoRank
+  (∀ r ∈ runs, ∀ pid ∈ r.reworkParents,
+    ∃ p, lookupRun runs pid = some p ∧ p.topoRank < r.topoRank) ∧
+  ∀ r ∈ runs, r.reworkParents.Nodup
 
 def parentOk (runs : List ProductionRun) (r : ProductionRun) (pid : Nat) : Bool :=
   match lookupRun runs pid with
@@ -373,7 +423,8 @@ def parentOk (runs : List ProductionRun) (r : ProductionRun) (pid : Nat) : Bool 
   | none => false
 
 def checkReworkGraphValid (runs : List ProductionRun) : Bool :=
-  decide ((runs.map (·.runId)).Nodup) && runs.all (fun r => r.reworkParents.all (parentOk runs r))
+  decide ((runs.map (·.runId)).Nodup) && runs.all (fun r => r.reworkParents.all (parentOk runs r)) &&
+  runs.all (fun r => decide r.reworkParents.Nodup)
 
 theorem parentOk_iff (runs : List ProductionRun) (r : ProductionRun) (pid : Nat) :
     parentOk runs r pid = true ↔ ∃ p, lookupRun runs pid = some p ∧ p.topoRank < r.topoRank := by
@@ -383,7 +434,7 @@ theorem parentOk_iff (runs : List ProductionRun) (r : ProductionRun) (pid : Nat)
 theorem checkReworkGraphValid_iff (runs : List ProductionRun) :
     checkReworkGraphValid runs = true ↔ ReworkGraphValid runs := by
   simp only [checkReworkGraphValid, ReworkGraphValid, Bool.and_eq_true, decide_eq_true_eq,
-    List.all_eq_true, parentOk_iff]
+    List.all_eq_true, parentOk_iff, and_assoc]
 
 theorem checkReworkGraphValid_sound {runs : List ProductionRun}
     (h : checkReworkGraphValid runs = true) : ReworkGraphValid runs :=
@@ -418,7 +469,7 @@ theorem reach_source_exists {runs : List ProductionRun} (hv : ReworkGraphValid r
     {a c : Nat} (h : ReworkReachable runs a c) : ∃ p, lookupRun runs a = some p := by
   induction h with
   | edge hr hpid =>
-      obtain ⟨p, hp, _⟩ := hv.2 _ hr _ hpid
+      obtain ⟨p, hp, _⟩ := hv.2.1 _ hr _ hpid
       exact ⟨p, hp⟩
   | trans _ _ ih1 _ => exact ih1
 
@@ -438,7 +489,7 @@ theorem reach_closure_sound {β : Type} {runs : List ProductionRun} (sel : Produ
       have hself := lookupRun_self hv.1 hr'
       rw [hself] at hr
       cases hr
-      obtain ⟨p', hp', hlt⟩ := hv.2 _ hr' _ hpid
+      obtain ⟨p', hp', hlt⟩ := hv.2.1 _ hr' _ hpid
       rw [hp] at hp'
       cases hp'
       refine ⟨?_, hlt⟩
@@ -497,21 +548,72 @@ theorem direct_sub_effective (runs : List ProductionRun) (r : ProductionRun) :
 
 /-! ## Per-run compliance (21 CFR § 117.135) and line simulation -/
 
+/-- Label consistency (21 U.S.C. § 343(a) truthfulness; P9-04): a free-from claim never
+    contradicts the "Contains" label or the precautionary "may contain" statement; a "may
+    contain" statement never names an allergen that is an actual (effective direct) ingredient
+    (FDA Edition 5, D.11–D.15); and supplier-declared possible cross-contact is disclosed by
+    precautionary labeling. -/
+def LabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Prop :=
+  DisjointSet r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) ∧
+  DisjointSet r.palDeclared (effectiveDirect runs r) ∧
+  SubSet (effectiveSupplierCC runs r) r.palDeclared
+
+def checkLabelConsistent (runs : List ProductionRun) (r : ProductionRun) : Bool :=
+  checkDisjoint r.sku.freeFromClaims (r.declaredLabel ++ r.palDeclared) &&
+  checkDisjoint r.palDeclared (effectiveDirect runs r) &&
+  checkSubSet (effectiveSupplierCC runs r) r.palDeclared
+
+theorem checkLabelConsistent_iff (runs : List ProductionRun) (r : ProductionRun) :
+    checkLabelConsistent runs r = true ↔ LabelConsistent runs r := by
+  simp only [checkLabelConsistent, LabelConsistent, Bool.and_eq_true, checkSubSet_iff,
+    checkDisjoint_iff, and_assoc]
+
+/-- Cross-contact safety (21 CFR § 117.135(c)(2)(i), (c)(3)), deliberately independent of the
+    run's `declaredLabel` and `palDeclared`: no unknown ancestry or exposure, all unmitigated
+    residue is among the run's own effective direct allergens, and free-from claims are disjoint
+    from every allergen that is or may be present (direct, supplier cross-contact, unmitigated
+    residue, possible cross-contact carried on the equipment, below-LOD history). -/
+def CrossContactSafe (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : Prop :=
+  effectiveUnknown runs r = false ∧ st.exposedUnknown = false ∧
+  SubSet st.unmitigatedResidue (effectiveDirect runs r) ∧
+  DisjointSet r.sku.freeFromClaims
+    (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
+      st.possibleCrossContactResidue ++ st.belowLODHistory)
+
+def checkCrossContactSafe (runs : List ProductionRun) (st : LineState) (r : ProductionRun) :
+    Bool :=
+  !effectiveUnknown runs r && !st.exposedUnknown &&
+  checkSubSet st.unmitigatedResidue (effectiveDirect runs r) &&
+  checkDisjoint r.sku.freeFromClaims
+    (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
+      st.possibleCrossContactResidue ++ st.belowLODHistory)
+
+theorem checkCrossContactSafe_iff (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) : checkCrossContactSafe runs st r = true ↔ CrossContactSafe runs st r := by
+  simp only [checkCrossContactSafe, CrossContactSafe, Bool.and_eq_true, Bool.not_eq_true',
+    checkSubSet_iff, checkDisjoint_iff, and_assoc]
+
 /-- `RunCompliant runs st r`, where `st` is the line state after the changeover action (just
     before the run):
     (v) no `.unknown` ancestry and no unknown exposure on the line;
-    (ii) every effective direct allergen is on the label (21 CFR § 117.135(c)(2)(ii));
+    (ii) every effective direct allergen is on the label (21 U.S.C. § 343(w);
+        21 CFR § 117.135(c)(2)(ii));
     (i) all unmitigated residue is among the run's own effective direct allergens
         (21 CFR § 117.135(c)(2)(i)), independent of `palDeclared`;
     (iii) free-from claims are disjoint from effective direct, supplier cross-contact,
-        unmitigated residue and below-LOD history. -/
+        unmitigated residue, possible cross-contact residue and below-LOD history;
+    (vi) possible cross-contact carried on the equipment is disclosed by "may contain"
+        labeling (P9-06; it is never promoted to a direct allergen);
+    (vii) `LabelConsistent`. -/
 def RunCompliant (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : Prop :=
   effectiveUnknown runs r = false ∧ st.exposedUnknown = false ∧
   SubSet (effectiveDirect runs r) r.declaredLabel ∧
   SubSet st.unmitigatedResidue (effectiveDirect runs r) ∧
   DisjointSet r.sku.freeFromClaims
     (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
-      st.belowLODHistory)
+      st.possibleCrossContactResidue ++ st.belowLODHistory) ∧
+  SubSet st.possibleCrossContactResidue r.palDeclared ∧
+  LabelConsistent runs r
 
 def checkRunCompliant (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : Bool :=
   !effectiveUnknown runs r && !st.exposedUnknown &&
@@ -519,18 +621,53 @@ def checkRunCompliant (runs : List ProductionRun) (st : LineState) (r : Producti
   checkSubSet st.unmitigatedResidue (effectiveDirect runs r) &&
   checkDisjoint r.sku.freeFromClaims
     (effectiveDirect runs r ++ effectiveSupplierCC runs r ++ st.unmitigatedResidue ++
-      st.belowLODHistory)
+      st.possibleCrossContactResidue ++ st.belowLODHistory) &&
+  checkSubSet st.possibleCrossContactResidue r.palDeclared &&
+  checkLabelConsistent runs r
 
 theorem checkRunCompliant_iff (runs : List ProductionRun) (st : LineState) (r : ProductionRun) :
     checkRunCompliant runs st r = true ↔ RunCompliant runs st r := by
   simp only [checkRunCompliant, RunCompliant, Bool.and_eq_true, Bool.not_eq_true',
-    checkSubSet_iff, checkDisjoint_iff, and_assoc]
+    checkSubSet_iff, checkDisjoint_iff, checkLabelConsistent_iff, and_assoc]
 
-/-- State after a run: its effective direct allergens join the unmitigated residue. -/
+/-- A compliant run is cross-contact safe. -/
+theorem checkRunCompliant_crossContactSafe {runs : List ProductionRun} {st : LineState}
+    {r : ProductionRun} (h : checkRunCompliant runs st r = true) :
+    checkCrossContactSafe runs st r = true := by
+  have h' := (checkRunCompliant_iff runs st r).1 h
+  exact (checkCrossContactSafe_iff runs st r).2 ⟨h'.1, h'.2.1, h'.2.2.2.1, h'.2.2.2.2.1⟩
+
+/-- State after a run: its effective direct allergens join the unmitigated residue and its
+    effective supplier cross-contact joins the possible cross-contact residue. -/
 def afterRun (runs : List ProductionRun) (st : LineState) (r : ProductionRun) : LineState :=
   { st with
     unmitigatedResidue := setUnion st.unmitigatedResidue (effectiveDirect runs r)
+    possibleCrossContactResidue :=
+      setUnion st.possibleCrossContactResidue (effectiveSupplierCC runs r)
     exposedUnknown := st.exposedUnknown || effectiveUnknown runs r }
+
+theorem afterRun_possible_cc (runs : List ProductionRun) (st : LineState) (r : ProductionRun) :
+    SubSet (effectiveSupplierCC runs r) (afterRun runs st r).possibleCrossContactResidue :=
+  fun _ h => List.mem_append_right _ h
+
+/-- Possible supplier cross-contact left on the equipment (not removed by a passing validated
+    wet wash) blocks a downstream free-from claim on that allergen. -/
+theorem unwashed_supplier_cc_blocks_free_from (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (a : Allergen) (hp : a ∈ st.possibleCrossContactResidue)
+    (hf : a ∈ r.sku.freeFromClaims) : checkRunCompliant runs st r = false := by
+  cases hc : checkRunCompliant runs st r
+  · rfl
+  · exfalso
+    have hd := ((checkRunCompliant_iff runs st r).1 hc).2.2.2.2.1
+    exact hd a hf (by simp [hp])
+
+/-- Dry brushing between runs leaves the possible cross-contact in place, so the downstream
+    free-from claim still fails. -/
+theorem dryBrush_supplier_cc_blocks_free_from (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (a : Allergen) (hp : a ∈ st.possibleCrossContactResidue)
+    (hf : a ∈ r.sku.freeFromClaims) :
+    checkRunCompliant runs (stepCleaning st .dryBrush) r = false :=
+  unwashed_supplier_cc_blocks_free_from runs _ r a hp hf
 
 /-- Simulate one line, in order, from state `st`. -/
 def checkLineFrom (runs : List ProductionRun) : LineState → List ProductionRun → Bool
@@ -562,12 +699,44 @@ def checkPositionsIncreasing : List ProductionRun → Bool
   | a :: b :: t => decide (a.position < b.position) && checkPositionsIncreasing (b :: t)
   | _ => true
 
-/-- Valid inputs: a valid acyclic rework graph, no `.unknown` ancestry anywhere, and strictly
-    increasing positions on every line (so list order is line order). -/
+/-- Same-line causal rework (P9-01): a rework parent on the same line as its child runs
+    strictly earlier on that line. Cross-line rework is permitted. -/
+def SameLineReworkCausal (runs : List ProductionRun) : Prop :=
+  ∀ r ∈ runs, ∀ pid ∈ r.reworkParents, ∀ p,
+    lookupRun runs pid = some p → p.line = r.line → p.position < r.position
+
+def checkSameLineReworkCausal (runs : List ProductionRun) : Bool :=
+  runs.all fun r =>
+    r.reworkParents.all fun pid =>
+      match lookupRun runs pid with
+      | some p => !(p.line == r.line) || decide (p.position < r.position)
+      | none => true
+
+theorem checkSameLineReworkCausal_iff (runs : List ProductionRun) :
+    checkSameLineReworkCausal runs = true ↔ SameLineReworkCausal runs := by
+  unfold checkSameLineReworkCausal SameLineReworkCausal
+  simp only [List.all_eq_true]
+  constructor
+  · intro h r hr pid hpid p hp hl
+    have := h r hr pid hpid
+    rw [hp] at this
+    simpa [hl] using this
+  · intro h r hr pid hpid
+    cases hp : lookupRun runs pid with
+    | none => rfl
+    | some p =>
+        by_cases hl : p.line = r.line
+        · simp [hl, h r hr pid hpid p hp hl]
+        · simp [hl]
+
+/-- Valid inputs: a valid acyclic rework graph (distinct ids, resolvable lower-rank parents, no
+    duplicate parents), no `.unknown` ancestry anywhere, strictly increasing positions on every
+    line (so list order is line order), and same-line causal rework. -/
 def checkScheduleInputsValid (runs : List ProductionRun) : Bool :=
   checkReworkGraphValid runs &&
   runs.all (fun r => !effectiveUnknown runs r) &&
-  runs.all (fun r => checkPositionsIncreasing (lineRuns runs r.line))
+  runs.all (fun r => checkPositionsIncreasing (lineRuns runs r.line)) &&
+  checkSameLineReworkCausal runs
 
 def checkScheduleSafe (runs : List ProductionRun) : Bool :=
   checkScheduleInputsValid runs &&
@@ -600,48 +769,75 @@ theorem evaluateSchedule_verified_sound {runs : List ProductionRun}
     simp [h1, h2] at h
   refine ⟨(checkScheduleSafe_iff runs).1 h2, ?_⟩
   simp only [checkScheduleInputsValid, Bool.and_eq_true] at h1
-  exact checkReworkGraphValid_sound h1.1.1
+  exact checkReworkGraphValid_sound h1.1.1.1
 
-/-- Precautionary allergen labeling never changes cross-contact compliance. -/
+/-- Precautionary allergen labeling never changes cross-contact safety. (Since Gate 3 the full
+    `checkRunCompliant` also checks label consistency, which does read `palDeclared`; the
+    cross-contact half is stated on `checkCrossContactSafe`.) -/
 theorem pal_does_not_excuse_cross_contact (runs : List ProductionRun) (st : LineState)
     (r : ProductionRun) (pal : List Allergen) :
-    checkRunCompliant runs st { r with palDeclared := pal } = checkRunCompliant runs st r := by
+    checkCrossContactSafe runs st { r with palDeclared := pal } =
+      checkCrossContactSafe runs st r := by
   have hd : effectiveDirect runs { r with palDeclared := pal } = effectiveDirect runs r := by
     unfold effectiveDirect closure; rfl
   have hs : effectiveSupplierCC runs { r with palDeclared := pal } = effectiveSupplierCC runs r := by
     unfold effectiveSupplierCC closure; rfl
   have hu : effectiveUnknown runs { r with palDeclared := pal } = effectiveUnknown runs r := by
     unfold effectiveUnknown closure; rfl
-  simp only [checkRunCompliant, hd, hs, hu]
+  simp only [checkCrossContactSafe, hd, hs, hu]
+
+/-- The declared "Contains" label never changes cross-contact safety. -/
+theorem label_does_not_excuse_cross_contact (runs : List ProductionRun) (st : LineState)
+    (r : ProductionRun) (lbl : List Allergen) :
+    checkCrossContactSafe runs st { r with declaredLabel := lbl } =
+      checkCrossContactSafe runs st r := by
+  have hd : effectiveDirect runs { r with declaredLabel := lbl } = effectiveDirect runs r := by
+    unfold effectiveDirect closure; rfl
+  have hs : effectiveSupplierCC runs { r with declaredLabel := lbl } =
+      effectiveSupplierCC runs r := by
+    unfold effectiveSupplierCC closure; rfl
+  have hu : effectiveUnknown runs { r with declaredLabel := lbl } = effectiveUnknown runs r := by
+    unfold effectiveUnknown closure; rfl
+  simp only [checkCrossContactSafe, hd, hs, hu]
 
 /-- Unmitigated cross-contact fails whatever the "may contain" statement says. -/
 theorem pal_cannot_cover_residue (runs : List ProductionRun) (st : LineState)
     (r : ProductionRun) (pal : List Allergen)
     (h : ¬ SubSet st.unmitigatedResidue (effectiveDirect runs r)) :
     checkRunCompliant runs st { r with palDeclared := pal } = false := by
-  rw [pal_does_not_excuse_cross_contact]
-  cases hc : checkRunCompliant runs st r
+  have hd : effectiveDirect runs { r with palDeclared := pal } = effectiveDirect runs r := by
+    unfold effectiveDirect closure; rfl
+  cases hc : checkRunCompliant runs st { r with palDeclared := pal }
   · rfl
-  · exact absurd ((checkRunCompliant_iff runs st r).1 hc).2.2.2.1 h
+  · have := ((checkRunCompliant_iff runs st _).1 hc).2.2.2.1
+    rw [hd] at this
+    exact absurd this h
 
 /-! ## Strict dedicated-line semantics -/
 
-def lineStateBeforeAux (runs : List ProductionRun) (id : Nat) :
+/-- Line state just before the run equal (as a whole record, P9-G01) to `target`. -/
+def lineStateBeforeAux (runs : List ProductionRun) (target : ProductionRun) :
     LineState → List ProductionRun → Option LineState
   | _, [] => none
   | st, r :: rest =>
-      if r.runId == id then some (stepCleaning st r.cleaningBefore)
-      else lineStateBeforeAux runs id (afterRun runs (stepCleaning st r.cleaningBefore) r) rest
+      if r == target then some (stepCleaning st r.cleaningBefore)
+      else lineStateBeforeAux runs target (afterRun runs (stepCleaning st r.cleaningBefore) r) rest
 
-/-- Line state just before run `r` (after its changeover action). -/
+/-- Line state just before run `r` (after its changeover action); `none` unless `r` itself is
+    in the schedule. -/
 def runStateBefore (runs : List ProductionRun) (r : ProductionRun) : Option LineState :=
-  lineStateBeforeAux runs r.runId emptyLineState (lineRuns runs r.line)
+  lineStateBeforeAux runs r emptyLineState (lineRuns runs r.line)
 
-/-- A run is strictly dedicated-free when its line state before it is completely empty: no
-    unmitigated residue and no below-LOD history (a washed line is not a dedicated line). -/
+/-- A run is strictly dedicated-free when the schedule inputs are valid, its line simulates
+    safely, and its line state before it is completely empty: no unmitigated residue, no
+    possible cross-contact residue and no below-LOD history (a washed line is not a dedicated
+    line). -/
 def checkRunStrictDedicatedFree (runs : List ProductionRun) (r : ProductionRun) : Bool :=
+  checkScheduleInputsValid runs && checkLineFrom runs emptyLineState (lineRuns runs r.line) &&
   match runStateBefore runs r with
-  | some st => st.unmitigatedResidue.isEmpty && st.belowLODHistory.isEmpty && !st.exposedUnknown
+  | some st =>
+      st.unmitigatedResidue.isEmpty && st.possibleCrossContactResidue.isEmpty &&
+      st.belowLODHistory.isEmpty && !st.exposedUnknown
   | none => false
 
 /-- SPEC §13 name for the per-run strict check. -/
@@ -651,7 +847,7 @@ def StrictDedicatedSafe (runs : List ProductionRun) : Prop :=
   ScheduleSafe runs ∧
   ∀ r ∈ runs, r.cleaningBefore = .dedicatedLine →
     ∃ st, runStateBefore runs r = some st ∧ st.unmitigatedResidue = [] ∧
-      st.belowLODHistory = []
+      st.possibleCrossContactResidue = [] ∧ st.belowLODHistory = []
 
 def checkStrictDedicatedSafe (runs : List ProductionRun) : Bool :=
   checkScheduleSafe runs &&
@@ -662,15 +858,37 @@ def checkStrictDedicatedSafe (runs : List ProductionRun) : Bool :=
 
 theorem checkRunStrictDedicatedFree_sound {runs : List ProductionRun} {r : ProductionRun}
     (h : checkRunStrictDedicatedFree runs r = true) :
+    checkScheduleInputsValid runs = true ∧
     ∃ st, runStateBefore runs r = some st ∧ st.unmitigatedResidue = [] ∧
-      st.belowLODHistory = [] := by
+      st.possibleCrossContactResidue = [] ∧ st.belowLODHistory = [] := by
   unfold checkRunStrictDedicatedFree at h
   cases hs : runStateBefore runs r with
-  | none => rw [hs] at h; cases h
+  | none => rw [hs] at h; simp at h
   | some st =>
       rw [hs] at h
       simp only [Bool.and_eq_true, List.isEmpty_iff] at h
-      exact ⟨st, rfl, h.1.1, h.1.2⟩
+      exact ⟨h.1.1, st, rfl, h.2.1.1.1, h.2.1.1.2, h.2.1.2⟩
+
+/-- A run not in the schedule (e.g. a forged record reusing a scheduled run id) is never
+    strictly dedicated-free. -/
+theorem strictDedicatedFree_requires_member {runs : List ProductionRun} {r : ProductionRun}
+    (h : checkRunStrictDedicatedFree runs r = true) : r ∈ runs := by
+  have hsome : ∀ (xs : List ProductionRun) (st : LineState) (o : LineState),
+      lineStateBeforeAux runs r st xs = some o → r ∈ xs := by
+    intro xs
+    induction xs with
+    | nil => intro st o h; simp [lineStateBeforeAux] at h
+    | cons x xs ih =>
+        intro st o h
+        unfold lineStateBeforeAux at h
+        by_cases hx : x = r
+        · subst hx; exact List.mem_cons_self ..
+        · simp only [beq_iff_eq, hx, ite_false] at h
+          exact List.mem_cons_of_mem _ (ih _ _ h)
+  obtain ⟨_, st, hs, _⟩ := checkRunStrictDedicatedFree_sound h
+  have := hsome _ _ _ hs
+  unfold lineRuns at this
+  exact (List.mem_filter.1 this).1
 
 theorem checkStrictDedicatedSafe_sound {runs : List ProductionRun}
     (h : checkStrictDedicatedSafe runs = true) : StrictDedicatedSafe runs := by
@@ -680,13 +898,28 @@ theorem checkStrictDedicatedSafe_sound {runs : List ProductionRun}
   intro r hr hd
   have := h.2 r hr
   rw [hd] at this
-  exact checkRunStrictDedicatedFree_sound this
+  exact (checkRunStrictDedicatedFree_sound this).2
 
 /-! ## Changeover washes and the antichain lower bound -/
 
+/-- Number of effective (passing validated wet) washes in a schedule, counted on every run's
+    `cleaningBefore`, including slot 0. A wash before the first run of a line is startup
+    sanitation, not an inter-run changeover; it is counted because it is executed, but from a
+    clean start (`emptyLineState`) it clears nothing, so an optimal schedule never spends one
+    there. The Dilworth bounds hold for this count, which is at least the changeover count. -/
 def changeoverWashCount : List ProductionRun → Nat
   | [] => 0
   | r :: rest => (if isEffectiveWash r.cleaningBefore then 1 else 0) + changeoverWashCount rest
+
+theorem washCount_filter_split (p : ProductionRun → Bool) :
+    ∀ xs : List ProductionRun,
+      changeoverWashCount (xs.filter p) + changeoverWashCount (xs.filter (fun x => !p x)) =
+        changeoverWashCount xs
+  | [] => rfl
+  | x :: xs => by
+      have ih := washCount_filter_split p xs
+      cases hp : p x <;> cases hw : isEffectiveWash x.cleaningBefore <;>
+        simp [hp, hw, changeoverWashCount] <;> omega
 
 def Incomparable (s t : List Allergen) : Prop := ¬ SubSet s t ∧ ¬ SubSet t s
 
@@ -953,49 +1186,302 @@ theorem no_wash_between_implies_subset (runs : List ProductionRun) (st : LineSta
 def checkAntichainCovered (runs : List ProductionRun) (K : List (List Allergen)) : Bool :=
   K.all (fun s => runs.any (fun r => checkSetEq s (effectiveDirect runs r)))
 
+theorem checkAntichainCovered_sound {runs : List ProductionRun} {K : List (List Allergen)}
+    (h : checkAntichainCovered runs K = true) : CoversAntichain runs runs K := by
+  intro s hs
+  simp only [checkAntichainCovered, List.all_eq_true, List.any_eq_true] at h
+  obtain ⟨r, hr, he⟩ := h s hs
+  exact ⟨r, hr, (checkSetEq_iff _ _).1 he⟩
+
+/-- All runs on one line. -/
+def SingleLine (runs : List ProductionRun) : Prop :=
+  ∃ ln : String, ∀ r ∈ runs, r.line = ln
+
+def checkSingleLine (runs : List ProductionRun) : Bool :=
+  match runs with
+  | [] => true
+  | r :: rest => rest.all (·.line == r.line)
+
+theorem checkSingleLine_iff_SingleLine (runs : List ProductionRun) :
+    checkSingleLine runs = true ↔ SingleLine runs := by
+  cases runs with
+  | nil =>
+      constructor
+      · intro _; exact ⟨"", by simp⟩
+      · intro _; rfl
+  | cons r rest =>
+      simp only [checkSingleLine, SingleLine, List.all_eq_true, beq_iff_eq, List.mem_cons,
+        forall_eq_or_imp]
+      constructor
+      · intro h; exact ⟨r.line, rfl, h⟩
+      · rintro ⟨ln, h1, h2⟩ x hx
+        rw [h2 x hx, h1]
+
+/-- On a single-line schedule the line's runs are the whole schedule. -/
+theorem lineRuns_singleLine {runs : List ProductionRun} {r : ProductionRun}
+    (hs : SingleLine runs) (hr : r ∈ runs) : lineRuns runs r.line = runs := by
+  obtain ⟨ln, h⟩ := hs
+  unfold lineRuns
+  rw [List.filter_eq_self]
+  intro x hx
+  simp [h x hx, h r hr]
+
+/-- A safe single-line schedule simulates safely from the clean start. -/
+theorem singleLine_safe_checkLineFrom {sched : List ProductionRun}
+    (hsafe : checkScheduleSafe sched = true) (hs : SingleLine sched) :
+    checkLineFrom sched emptyLineState sched = true := by
+  cases sched with
+  | nil => rfl
+  | cons r rest =>
+      have hr : r ∈ r :: rest := List.mem_cons_self ..
+      simp only [checkScheduleSafe, Bool.and_eq_true, List.all_eq_true] at hsafe
+      have := hsafe.2 r hr
+      rw [lineRuns_singleLine hs hr] at this
+      exact this
+
+/-- Antichain-aware evaluation with a wash budget. `.invalid` for invalid inputs, a multi-line
+    schedule (P9-03) or a `K` that is not an antichain (P9-G03); `.infeasible` only for a
+    checked antichain whose sets are all produced by the catalog `runs` and
+    `maxWashes + 1 < K.length`. -/
 def evaluateScheduleWithAntichain (maxWashes : Nat) (runs : List ProductionRun)
     (K : List (List Allergen)) : AllergenVerdict :=
-  if !checkScheduleInputsValid runs then .invalid
-  else if checkAntichain K && checkAntichainCovered runs K && decide (maxWashes + 1 < K.length)
-    then .infeasible
-  else if checkScheduleSafe runs && decide (changeoverWashCount runs ≤ maxWashes) then .verified
-  else .indeterminate
+  if !checkScheduleInputsValid runs || !checkSingleLine runs || !checkAntichain K then
+    .invalid
+  else if checkAntichainCovered runs K && decide (maxWashes + 1 < K.length) then
+    .infeasible
+  else if checkScheduleSafe runs && decide (changeoverWashCount runs ≤ maxWashes) then
+    .verified
+  else
+    .indeterminate
 
 theorem evaluateScheduleWithAntichain_infeasible_sound {maxWashes : Nat}
     {runs : List ProductionRun} {K : List (List Allergen)}
     (h : evaluateScheduleWithAntichain maxWashes runs K = .infeasible) :
-    Antichain K ∧
-    ∀ (ctx sched : List ProductionRun) (st : LineState),
+    SingleLine runs ∧ Antichain K ∧ CoversAntichain runs runs K ∧ maxWashes + 1 < K.length ∧
+    (∀ (ctx sched : List ProductionRun) (st : LineState),
       checkLineFrom ctx st sched = true → CoversAntichain ctx sched K →
-      maxWashes < changeoverWashCount sched := by
+      maxWashes < changeoverWashCount sched) ∧
+    (∀ sched : List ProductionRun, checkScheduleSafe sched = true → SingleLine sched →
+      CoversAntichain sched sched K → maxWashes < changeoverWashCount sched) := by
   unfold evaluateScheduleWithAntichain at h
-  cases h1 : checkScheduleInputsValid runs <;>
-  cases h2 : (checkAntichain K && checkAntichainCovered runs K &&
-    decide (maxWashes + 1 < K.length)) <;>
+  cases h1 : checkScheduleInputsValid runs <;> cases h1' : checkSingleLine runs <;>
+  cases h1'' : checkAntichain K <;>
+  cases h2 : (checkAntichainCovered runs K && decide (maxWashes + 1 < K.length)) <;>
   cases h3 : (checkScheduleSafe runs && decide (changeoverWashCount runs ≤ maxWashes)) <;>
-    simp only [h1, h2, h3, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte,
-      reduceCtorEq] at h
+    simp only [h1, h1', h1'', h2, h3, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+      Bool.or_false, Bool.false_or, Bool.or_self, ↓reduceIte, reduceCtorEq] at h
   all_goals
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
-    have hK := checkAntichain_sound h2.1.1
-    refine ⟨hK, ?_⟩
-    intro ctx sched st hs hc
-    have := antichain_wash_lower_bound ctx sched st K hs hK hc
-    omega
+    have hK := checkAntichain_sound h1''
+    have hgen : ∀ (ctx sched : List ProductionRun) (st : LineState),
+        checkLineFrom ctx st sched = true → CoversAntichain ctx sched K →
+        maxWashes < changeoverWashCount sched := by
+      intro ctx sched st hs hc
+      have := antichain_wash_lower_bound ctx sched st K hs hK hc
+      omega
+    refine ⟨(checkSingleLine_iff_SingleLine runs).1 h1', hK, checkAntichainCovered_sound h2.1,
+      h2.2, hgen, ?_⟩
+    intro sched hsafe hs hc
+    exact hgen sched sched emptyLineState (singleLine_safe_checkLineFrom hsafe hs) hc
+
+/-- `.infeasible` excludes the catalog schedule itself being safe within the budget. -/
+theorem evaluateScheduleWithAntichain_infeasible_not_safe {maxWashes : Nat}
+    {runs : List ProductionRun} {K : List (List Allergen)}
+    (h : evaluateScheduleWithAntichain maxWashes runs K = .infeasible) :
+    ¬ (checkScheduleSafe runs = true ∧ changeoverWashCount runs ≤ maxWashes) := by
+  obtain ⟨hs, _, hc, _, _, hall⟩ := evaluateScheduleWithAntichain_infeasible_sound h
+  rintro ⟨hsafe, hle⟩
+  have := hall runs hsafe hs hc
+  omega
 
 theorem evaluateScheduleWithAntichain_verified_sound {maxWashes : Nat}
     {runs : List ProductionRun} {K : List (List Allergen)}
     (h : evaluateScheduleWithAntichain maxWashes runs K = .verified) :
     ScheduleSafe runs ∧ changeoverWashCount runs ≤ maxWashes := by
   unfold evaluateScheduleWithAntichain at h
-  cases h1 : checkScheduleInputsValid runs <;>
-  cases h2 : (checkAntichain K && checkAntichainCovered runs K &&
-    decide (maxWashes + 1 < K.length)) <;>
+  cases h1 : checkScheduleInputsValid runs <;> cases h1' : checkSingleLine runs <;>
+  cases h1'' : checkAntichain K <;>
+  cases h2 : (checkAntichainCovered runs K && decide (maxWashes + 1 < K.length)) <;>
   cases h3 : (checkScheduleSafe runs && decide (changeoverWashCount runs ≤ maxWashes)) <;>
-    simp only [h1, h2, h3, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte,
-      reduceCtorEq] at h
+    simp only [h1, h1', h1'', h2, h3, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+      Bool.or_false, Bool.false_or, Bool.or_self, ↓reduceIte, reduceCtorEq] at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h3
   exact ⟨(checkScheduleSafe_iff runs).1 h3.1, h3.2⟩
+
+/-- `.infeasible` and a safe within-budget reading of the same runs are mutually exclusive. -/
+theorem evaluateScheduleWithAntichain_infeasible_ne_verified (maxWashes : Nat)
+    (runs : List ProductionRun) (K : List (List Allergen)) :
+    ¬ (evaluateScheduleWithAntichain maxWashes runs K = .infeasible ∧
+       ScheduleSafe runs ∧ changeoverWashCount runs ≤ maxWashes) := by
+  rintro ⟨h, hs, hle⟩
+  exact evaluateScheduleWithAntichain_infeasible_not_safe h
+    ⟨(checkScheduleSafe_iff runs).2 hs, hle⟩
+
+theorem filter_len_split {α : Type} (p : α → Bool) :
+    ∀ l : List α, (l.filter p).length + (l.filter (fun x => !p x)).length = l.length
+  | [] => rfl
+  | x :: l => by
+      have ih := filter_len_split p l
+      cases hp : p x <;> simp [hp] <;> omega
+
+theorem antichain_lines_aux (ctx sched : List ProductionRun) (st : LineState) :
+    ∀ (lines : List String) (K : List (List Allergen)), Antichain K →
+      (∀ ln ∈ lines, checkLineFrom ctx st (lineRuns sched ln) = true) →
+      (∀ s ∈ K, ∃ r ∈ sched, r.line ∈ lines ∧ SetEq s (effectiveDirect ctx r)) →
+      K.length ≤ (lines.map (fun ln => changeoverWashCount (lineRuns sched ln))).sum +
+        lines.length
+  | [], K, _, _, hcov => by
+      cases K with
+      | nil => simp
+      | cons s _ =>
+          obtain ⟨r, _, hl, _⟩ := hcov s (List.mem_cons_self ..)
+          cases hl
+  | ln :: ls, K, hK, hl, hcov => by
+      let P : List Allergen → Bool :=
+        fun s => (lineRuns sched ln).any (fun r => checkSetEq s (effectiveDirect ctx r))
+      have hsplit := filter_len_split P K
+      have hK1 : Antichain (K.filter P) := List.Pairwise.sublist List.filter_sublist hK
+      have hK2 : Antichain (K.filter (fun s => !P s)) :=
+        List.Pairwise.sublist List.filter_sublist hK
+      have hcov1 : CoversAntichain ctx (lineRuns sched ln) (K.filter P) := by
+        intro s hs
+        rw [List.mem_filter] at hs
+        have := hs.2
+        simp only [P, List.any_eq_true] at this
+        obtain ⟨r, hr, he⟩ := this
+        exact ⟨r, hr, (checkSetEq_iff _ _).1 he⟩
+      have hb1 := antichain_wash_lower_bound ctx (lineRuns sched ln) st (K.filter P)
+        (hl ln (List.mem_cons_self ..)) hK1 hcov1
+      have hb2 := antichain_lines_aux ctx sched st ls (K.filter (fun s => !P s)) hK2
+        (fun l hl' => hl l (List.mem_cons_of_mem _ hl'))
+        (by
+          intro s hs
+          rw [List.mem_filter] at hs
+          obtain ⟨r, hr, hrl, he⟩ := hcov s hs.1
+          refine ⟨r, hr, ?_, he⟩
+          rcases List.mem_cons.1 hrl with h | h
+          · exfalso
+            have hP : P s = true := by
+              simp only [P, List.any_eq_true]
+              refine ⟨r, ?_, (checkSetEq_iff _ _).2 he⟩
+              unfold lineRuns
+              rw [List.mem_filter]
+              exact ⟨hr, by simp [h]⟩
+            simp [hP] at hs
+          · exact h)
+      simp only [List.map_cons, List.sum_cons, List.length_cons]
+      omega
+
+theorem washCount_lines_le :
+    ∀ (lines : List String) (xs : List ProductionRun), lines.Nodup →
+      (lines.map (fun ln => changeoverWashCount (lineRuns xs ln))).sum ≤ changeoverWashCount xs
+  | [], _, _ => by simp
+  | ln :: ls, xs, hnd => by
+      rw [List.nodup_cons] at hnd
+      have hsplit := washCount_filter_split (fun r => r.line == ln) xs
+      have hrest : ∀ l ∈ ls, changeoverWashCount (lineRuns xs l) =
+          changeoverWashCount (lineRuns (xs.filter (fun r => !(r.line == ln))) l) := by
+        intro l hl
+        have hne : l ≠ ln := fun h => hnd.1 (h ▸ hl)
+        unfold lineRuns
+        rw [List.filter_filter]
+        congr 1
+        apply List.filter_congr
+        intro r _
+        by_cases h : r.line = l
+        · simp [h, hne]
+        · simp [h]
+      have ih := washCount_lines_le ls (xs.filter (fun r => !(r.line == ln))) hnd.2
+      rw [List.map_cons, List.sum_cons, List.map_congr_left hrest]
+      unfold lineRuns
+      unfold lineRuns at ih
+      omega
+
+/-- **Multi-line antichain lower bound (P9-03).** A safe schedule spread over a list of
+    distinct lines that produces every set of an antichain `K` needs at least
+    `K.length - lines.length` effective washes in total. -/
+theorem multiline_antichain_wash_lower_bound (sched : List ProductionRun) (lines : List String)
+    (K : List (List Allergen)) (hnd : lines.Nodup) (hlines : ∀ r ∈ sched, r.line ∈ lines)
+    (hsafe : checkScheduleSafe sched = true) (hK : Antichain K)
+    (hcov : CoversAntichain sched sched K) :
+    K.length ≤ changeoverWashCount sched + lines.length := by
+  have hl : ∀ ln ∈ lines, checkLineFrom sched emptyLineState (lineRuns sched ln) = true := by
+    intro ln _
+    cases h : lineRuns sched ln with
+    | nil => rfl
+    | cons r rest =>
+        have hr : r ∈ lineRuns sched ln := by rw [h]; exact List.mem_cons_self ..
+        unfold lineRuns at hr
+        rw [List.mem_filter] at hr
+        have hln : r.line = ln := by simpa using hr.2
+        simp only [checkScheduleSafe, Bool.and_eq_true, List.all_eq_true] at hsafe
+        have := hsafe.2 r hr.1
+        rw [hln, h] at this
+        exact this
+  have h1 := antichain_lines_aux sched sched emptyLineState lines K hK hl
+    (by
+      intro s hs
+      obtain ⟨r, hr, he⟩ := hcov s hs
+      exact ⟨r, hr, hlines r hr, he⟩)
+  have h2 := washCount_lines_le lines sched hnd
+  omega
+
+/-! ## Multi-shift chaining, catalog coverage -/
+
+/-- Line state after simulating `xs` from `st0` (end of a shift). -/
+def finalLineState (runs : List ProductionRun) : LineState → List ProductionRun → LineState
+  | st, [] => st
+  | st, r :: rest => finalLineState runs (afterRun runs (stepCleaning st r.cleaningBefore) r) rest
+
+/-- Checking a concatenated line run is checking the first shift, then the second from the
+    first shift's final state. -/
+theorem line_concat_iff_continue (runs : List ProductionRun) (st0 : LineState)
+    (xs ys : List ProductionRun) :
+    checkLineFrom runs st0 (xs ++ ys) = true ↔
+      checkLineFrom runs st0 xs = true ∧
+      checkLineFrom runs (finalLineState runs st0 xs) ys = true := by
+  induction xs generalizing st0 with
+  | nil => simp [checkLineFrom, finalLineState]
+  | cons x xs ih =>
+      simp only [List.cons_append, checkLineFrom, finalLineState, Bool.and_eq_true, ih, and_assoc]
+
+/-- Single-line check from an explicit starting state. -/
+def checkSingleLineFrom (runs : List ProductionRun) (st0 : LineState)
+    (xs : List ProductionRun) : Bool :=
+  checkSingleLine xs && checkLineFrom runs st0 xs
+
+/-- Evaluate one line of a schedule from an explicit starting state (e.g. the previous shift's
+    `finalLineState`) instead of the clean-start premise. -/
+def evaluateLineScheduleFrom (runs : List ProductionRun) (st0 : LineState) (ln : String) :
+    AllergenVerdict :=
+  if !checkScheduleInputsValid runs then .invalid
+  else if checkLineFrom runs st0 (lineRuns runs ln) then .verified
+  else .indeterminate
+
+/-- SPEC name for the chained evaluator. -/
+abbrev evaluateScheduleFrom := evaluateLineScheduleFrom
+
+theorem evaluateLineScheduleFrom_verified_sound {runs : List ProductionRun} {st0 : LineState}
+    {ln : String} (h : evaluateLineScheduleFrom runs st0 ln = .verified) :
+    checkScheduleInputsValid runs = true ∧ LineSafe runs st0 (lineRuns runs ln) := by
+  unfold evaluateLineScheduleFrom at h
+  cases h1 : checkScheduleInputsValid runs <;>
+  cases h2 : checkLineFrom runs st0 (lineRuns runs ln) <;> simp [h1, h2] at h
+  exact ⟨rfl, (checkLineFrom_iff runs _ _).1 h2⟩
+
+/-- Catalog coverage: every catalog SKU is produced by some run. -/
+def checkCoversCatalog (catalog : List AllergenSKU) (runs : List ProductionRun) : Bool :=
+  catalog.all fun s => runs.any fun r => r.sku == s
+
+theorem checkCoversCatalog_sound {catalog : List AllergenSKU} {runs : List ProductionRun}
+    (h : checkCoversCatalog catalog runs = true) : ∀ s ∈ catalog, ∃ r ∈ runs, r.sku = s := by
+  intro s hs
+  simp only [checkCoversCatalog, List.all_eq_true, List.any_eq_true, beq_iff_eq] at h
+  exact h s hs
+
+/-- The empty schedule is safe (the list-induction base case); require `checkCoversCatalog`
+    when a schedule must actually produce the catalog. -/
+theorem checkScheduleSafe_nil : checkScheduleSafe [] = true := rfl
 
 /-! ## The 9-bit category collapse -/
 
@@ -1064,34 +1550,58 @@ def checkDesignatedInputs (runs : List ProductionRun) : Bool :=
   checkDesignatedLines runs && checkAllergenNamesTrimmedDistinct runs &&
   checkNoUnknownProfiles runs && checkScheduleInputsValid runs
 
+/-- Internal plant policy (P9-05, stricter than 21 CFR § 117.135): `Line_B` is the dedicated
+    major-allergen-free line, so no run on it has effective direct or supplier cross-contact
+    allergens. -/
+def checkLineBAllergenFree (runs : List ProductionRun) : Bool :=
+  runs.all fun r => !(r.line == "Line_B") ||
+    (effectiveDirect runs r == [] && effectiveSupplierCC runs r == [])
+
+theorem checkLineBAllergenFree_sound {runs : List ProductionRun}
+    (h : checkLineBAllergenFree runs = true) :
+    ∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = [] := by
+  intro r hr hl
+  simp only [checkLineBAllergenFree, List.all_eq_true] at h
+  have := h r hr
+  simpa [hl] using this
+
 def checkDesignatedPlantSchedule (runs : List ProductionRun) : Bool :=
-  checkDesignatedInputs runs && checkScheduleSafe runs
+  checkDesignatedInputs runs && checkStrictDedicatedSafe runs && checkLineBAllergenFree runs
 
 def evaluateDesignatedPlantSchedule (runs : List ProductionRun) : AllergenVerdict :=
   if !checkDesignatedInputs runs then .invalid
-  else if checkScheduleSafe runs then .verified
+  else if checkStrictDedicatedSafe runs && checkLineBAllergenFree runs then .verified
   else .indeterminate
 
 theorem checkDesignatedPlantSchedule_sound {runs : List ProductionRun}
     (h : checkDesignatedPlantSchedule runs = true) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku.profile ≠ .unknown) := by
-  simp only [checkDesignatedPlantSchedule, checkDesignatedInputs, checkDesignatedLines,
-    checkNoUnknownProfiles, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
-  exact ⟨(checkScheduleSafe_iff runs).1 h.2, h.1.1.1.1, h.1.1.2⟩
+    (∀ r ∈ runs, r.sku.profile ≠ .unknown) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) := by
+  simp only [checkDesignatedPlantSchedule, Bool.and_eq_true] at h
+  have hsd := checkStrictDedicatedSafe_sound h.1.2
+  have hin := h.1.1
+  simp only [checkDesignatedInputs, checkDesignatedLines, checkNoUnknownProfiles,
+    Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hin
+  exact ⟨hsd.1, hin.1.1.1, hin.1.2, hsd, checkLineBAllergenFree_sound h.2⟩
 
 theorem evaluateDesignatedPlantSchedule_sound {runs : List ProductionRun}
     (h : evaluateDesignatedPlantSchedule runs = .verified) :
     checkDesignatedPlantSchedule runs = true := by
   unfold evaluateDesignatedPlantSchedule at h
   unfold checkDesignatedPlantSchedule
-  cases h1 : checkDesignatedInputs runs <;> cases h2 : checkScheduleSafe runs <;>
+  cases h1 : checkDesignatedInputs runs <;>
+  cases h2 : (checkStrictDedicatedSafe runs && checkLineBAllergenFree runs) <;>
     simp_all
 
 theorem evaluateDesignatedPlantSchedule_verified_sound {runs : List ProductionRun}
     (h : evaluateDesignatedPlantSchedule runs = .verified) :
     ScheduleSafe runs ∧ (∀ r ∈ runs, r.line ∈ designatedLines) ∧
-    (∀ r ∈ runs, r.sku.profile ≠ .unknown) :=
+    (∀ r ∈ runs, r.sku.profile ≠ .unknown) ∧ StrictDedicatedSafe runs ∧
+    (∀ r ∈ runs, r.line = "Line_B" →
+      effectiveDirect runs r = [] ∧ effectiveSupplierCC runs r = []) :=
   checkDesignatedPlantSchedule_sound (evaluateDesignatedPlantSchedule_sound h)
 
 end RobustFormulation.AllergenGraph
