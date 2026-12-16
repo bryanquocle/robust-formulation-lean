@@ -253,7 +253,7 @@ class SolverFixes(unittest.TestCase):
         cert = se.exact_vertex(lp, se.highs(lp))
         self.assertTrue(se.check_primal_dual(lp, cert))
         self.assertEqual(cert.obj, 1)
-        self.assertEqual(cert.y, [Fraction(1, 2), Fraction(1, 2)])
+        self.assertEqual(list(cert.y), [Fraction(1, 2), Fraction(1, 2)])
 
 
 @unittest.skipUnless(HAVE_SCIPY, "scipy/numpy not available")
@@ -1204,7 +1204,7 @@ class Phase7Pipeline(unittest.TestCase):
         self.assertEqual(o["batch_cost"], Fraction(119137, 50000))
         self.assertEqual(o["worst_protein"], Fraction(800172, 250025))
         self.assertEqual(o["worst_protein"] - Fraction(16, 5), Fraction(92, 250025))
-        self.assertEqual(o["slab_x"], [Fraction(661, 1120), Fraction(29833, 907200), Fraction(2, 25),
+        self.assertEqual(list(o["slab_x"]), [Fraction(661, 1120), Fraction(29833, 907200), Fraction(2, 25),
                                        Fraction(1, 20), Fraction(1, 50), Fraction(11, 50),
                                        Fraction(899, 129600)])
 
@@ -1848,7 +1848,7 @@ class Phase8Gate3(unittest.TestCase):
         L, C, S = self.L, self.C, self.S
         for box, mass in ((False, False), (True, False), (False, True)):
             ref = se.build_bio_lp(L, list(C), list(S), box=box, mass=mass)
-            self.assertEqual(ref.b[11:], [-c for c in C])
+            self.assertEqual(list(ref.b[11:]), [-c for c in C])
             for mk_c in self.forms(C):
                 for mk_s in self.forms(S):
                     self.assertEqual(se.build_bio_lp(L, mk_c(), mk_s(), box=box, mass=mass), ref)
@@ -2551,6 +2551,80 @@ class Phase8_1Gate3(unittest.TestCase):
             self.assertIn(f"theorem {t}", r)
             self.assertIn(f"#print axioms RobustFormulation.Phase8_1Regressions.Phase8_1Gate3.{t}",
                           audit)
+
+
+class WR02ExactLpMirror(unittest.TestCase):
+    """WR-02: exact `m x n` shapes and strict exact-rational coercion in the LP mirror."""
+
+    def test_float_ray_rejected(self):
+        with self.assertRaises(ValueError):
+            se.check_farkas_ineq(se.LP([[1.], [-1.]], [1, -1], [0]),
+                                 [Fraction(1) + Fraction(1, 10**20), 1])
+        with self.assertRaises(ValueError):
+            se.LP([[1.], [-1.]], [1, -1], [0])
+
+    def test_exact_ray_is_false(self):
+        lp = se.LP([[1], [-1]], [1, -1], [0])
+        self.assertFalse(se.check_farkas_ineq(lp, [Fraction(1) + Fraction(1, 10**20), 1]))
+        self.assertTrue(se.check_primal_dual(lp, se.Certificate([1], [0, 0], 0)))
+
+    def test_ragged_and_empty_shapes_rejected(self):
+        with self.assertRaises(ValueError):
+            se.LP([], [1], [0])
+        with self.assertRaises(ValueError):
+            se.LP([[1, 2], [3]], [1, 1], [0, 0])
+        with self.assertRaises(ValueError):
+            se.LP([[1]], [1, 2], [0])
+        ok = se.LP([], [], [0])
+        self.assertTrue(se.check_primal_dual(ok, se.Certificate([0], [], 0)))
+        self.assertFalse(se.check_primal_dual(ok, se.Certificate([0, 0], [], 0)))
+
+    def test_bad_scalars_rejected(self):
+        for bad in (True, 1.0, decimal.Decimal("NaN"), decimal.Decimal("Inf"), "1", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    se.LP([[bad]], [1], [0])
+                with self.assertRaises(ValueError):
+                    se.Certificate([bad], [0], 0)
+                with self.assertRaises(ValueError):
+                    se.check_farkas_ineq(se.LP([[1]], [1], [0]), [bad])
+                with self.assertRaises(ValueError):
+                    se.dot([bad], [1])
+        self.assertEqual(se.LP([[decimal.Decimal("0.5")]], [1], [0]).A, ((Fraction(1, 2),),))
+
+    def test_unset_records_rejected(self):
+        bare_lp = object.__new__(se.LP)
+        bare_cert = object.__new__(se.Certificate)
+        good = se.Certificate([1], [0, 0], 0)
+        with self.assertRaises(ValueError):
+            se.check_primal_dual(bare_lp, good)
+        with self.assertRaises(ValueError):
+            se.check_farkas_ineq(bare_lp, [1, 1])
+        with self.assertRaises(ValueError):
+            se.check_primal_dual(se.LP([[1], [-1]], [1, -1], [0]), bare_cert)
+        with self.assertRaises(ValueError):
+            se.check_primal_dual(se.LP([[1], [-1]], [1, -1], [0]), "cert")
+
+    def test_helpers_reject_length_mismatch(self):
+        with self.assertRaises(ValueError):
+            se.dot([1, 2], [1])
+        with self.assertRaises(ValueError):
+            se.mat_vec([[1, 2]], [1])
+        with self.assertRaises(ValueError):
+            se.vec_mat([1], [[1], [2]], 1)
+        with self.assertRaises(ValueError):
+            se.vec_mat([1, 1], [[1], [2, 3]], 1)
+        self.assertEqual(se.vec_mat([1, 1], [[1], [2]], 1), [Fraction(3)])
+
+    def test_records_are_immutable_tuples(self):
+        lp = se.LP([[1, 2]], [1], [0, 0])
+        self.assertIsInstance(lp.A, tuple)
+        self.assertIsInstance(lp.A[0], tuple)
+        with self.assertRaises(TypeError):
+            lp.A[0][0] = 5
+        cert = se.Certificate([1], [0], 0)
+        self.assertIsInstance(cert.x, tuple)
+        self.assertEqual(cert.obj, Fraction(0))
 
 
 if __name__ == "__main__":

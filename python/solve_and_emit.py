@@ -331,13 +331,81 @@ def robust_rows(lim: Limits, ings: list[Ingredient], up=None) -> list[tuple[list
     return rows
 
 
+def _lp_rat(v, label: str = "value") -> Fraction:
+    """Strict exact-rational coercion for the LP mirror (WR-02). Accepts `Fraction`, non-`bool`
+    `int`, and finite `Decimal` (converted exactly). Rejects `bool`, `float`, non-finite
+    `Decimal` and everything else with `ValueError`, so no IEEE-754 rounding ever enters exact
+    certificate checking."""
+    if isinstance(v, bool):
+        raise ValueError(f"{label}: bool is not an exact rational")
+    if isinstance(v, Fraction):
+        return v
+    if isinstance(v, int):
+        return Fraction(v)
+    if isinstance(v, Decimal):
+        if not v.is_finite():
+            raise ValueError(f"{label}: non-finite Decimal {v!r}")
+        return Fraction(v)
+    raise ValueError(f"{label}: expected Fraction, int or finite Decimal, got {type(v).__name__}")
+
+
+def _lp_vec(v, label: str = "vector") -> tuple:
+    """Materialize a vector once into an immutable tuple of exact rationals."""
+    if v is None or isinstance(v, (str, bytes, bytearray, dict, MappingProxyType)):
+        raise ValueError(f"{label}: expected a sequence of exact rationals")
+    try:
+        items = tuple(v)
+    except TypeError:
+        raise ValueError(f"{label}: expected a sequence of exact rationals") from None
+    return tuple(_lp_rat(a, f"{label}[{i}]") for i, a in enumerate(items))
+
+
+def _lp_shape(A, b, c) -> tuple:
+    """Exact `m x n` rectangular shape (WR-02): `len(A) == len(b)` and every row of `A` has
+    `len(c)` entries. Returns the coerced `(A, b, c)`."""
+    b, c = _lp_vec(b, "b"), _lp_vec(c, "c")
+    if A is None or isinstance(A, (str, bytes, bytearray, dict, MappingProxyType)):
+        raise ValueError("A: expected a sequence of rows")
+    try:
+        rows = tuple(A)
+    except TypeError:
+        raise ValueError("A: expected a sequence of rows") from None
+    A = tuple(_lp_vec(r, f"A[{i}]") for i, r in enumerate(rows))
+    if len(A) != len(b):
+        raise ValueError(f"LP shape: A has {len(A)} rows but b has {len(b)} entries")
+    for i, r in enumerate(A):
+        if len(r) != len(c):
+            raise ValueError(f"LP shape: row {i} of A has {len(r)} entries, c has {len(c)}")
+    return A, b, c
+
+
 @dataclass(frozen=True)
 class LP:
-    """min c.x  s.t.  A x >= b,  x >= 0 (Lean `LPData`)."""
+    """min c.x  s.t.  A x >= b,  x >= 0 (Lean `LPData`). Entries are stored as immutable
+    tuples of exact rationals with an exact `m x n` shape (WR-02)."""
 
-    A: list[list[Fraction]]
-    b: list[Fraction]
-    c: list[Fraction]
+    A: tuple
+    b: tuple
+    c: tuple
+
+    def __post_init__(self):
+        A, b, c = _lp_shape(self.A, self.b, self.c)
+        object.__setattr__(self, "A", A)
+        object.__setattr__(self, "b", b)
+        object.__setattr__(self, "c", c)
+
+
+def _check_lp(lp) -> LP:
+    """Re-validate an `LP` at a checker boundary, including records built with
+    `object.__new__(LP)` whose fields are unset or were never coerced."""
+    if not isinstance(lp, LP):
+        raise ValueError("expected an LP record")
+    try:
+        A, b, c = lp.A, lp.b, lp.c
+    except AttributeError:
+        raise ValueError("LP record has unset fields") from None
+    _lp_shape(A, b, c)
+    return lp
 
 
 def build_robust_lp(lim: Limits, ings: list[Ingredient]) -> LP:
@@ -366,15 +434,28 @@ def build_coupled_nominal_lp(lim: Limits, ings: list[Ingredient], y_nom: Fractio
 
 
 def dot(u, v) -> Fraction:
-    return sum((Fraction(a) * Fraction(b) for a, b in zip(u, v)), Fraction(0))
+    """Exact dot product of two equal-length exact-rational vectors (WR-02)."""
+    u, v = _lp_vec(u, "u"), _lp_vec(v, "v")
+    if len(u) != len(v):
+        raise ValueError(f"dot: length mismatch {len(u)} vs {len(v)}")
+    return sum((a * b for a, b in zip(u, v)), Fraction(0))
 
 
 def mat_vec(A, x):
+    """`A x` for a rectangular matrix whose rows all have `len(x)` entries."""
+    x = _lp_vec(x, "x")
     return [dot(row, x) for row in A]
 
 
 def vec_mat(y, A, n):
-    return [sum((y[i] * A[i][j] for i in range(len(A))), Fraction(0)) for j in range(n)]
+    """`yᵀ A` for `len(y) == len(A)` rows of exactly `n` entries each."""
+    y = _lp_vec(y, "y")
+    rows = tuple(_lp_vec(r, f"A[{i}]") for i, r in enumerate(A))
+    if len(y) != len(rows):
+        raise ValueError(f"vec_mat: y has {len(y)} entries, A has {len(rows)} rows")
+    if any(len(r) != n for r in rows):
+        raise ValueError(f"vec_mat: every row of A must have {n} entries")
+    return [sum((y[i] * rows[i][j] for i in range(len(rows))), Fraction(0)) for j in range(n)]
 
 
 # ---------------------------------------------------------------------------
@@ -418,13 +499,36 @@ def rank(rows: list[list[Fraction]]) -> int:
 
 @dataclass(frozen=True)
 class Certificate:
-    x: list[Fraction]
-    y: list[Fraction]
+    """Primal point, dual point and objective, stored as exact rationals (WR-02)."""
+
+    x: tuple
+    y: tuple
     obj: Fraction
+
+    def __post_init__(self):
+        object.__setattr__(self, "x", _lp_vec(self.x, "x"))
+        object.__setattr__(self, "y", _lp_vec(self.y, "y"))
+        object.__setattr__(self, "obj", _lp_rat(self.obj, "obj"))
+
+
+def _check_cert(cert) -> Certificate:
+    if not isinstance(cert, Certificate):
+        raise ValueError("expected a Certificate record")
+    try:
+        x, y, obj = cert.x, cert.y, cert.obj
+    except AttributeError:
+        raise ValueError("Certificate record has unset fields") from None
+    _lp_vec(x, "x")
+    _lp_vec(y, "y")
+    _lp_rat(obj, "obj")
+    return cert
 
 
 def check_primal_dual(lp: LP, cert: Certificate) -> bool:
-    """Exact mirror of Lean `checkPrimalDual` with epsilon = 0."""
+    """Exact mirror of Lean `checkPrimalDual` with epsilon = 0. Malformed records or entries
+    raise `ValueError`; a well-typed certificate of the wrong length returns `False`."""
+    _check_lp(lp)
+    _check_cert(cert)
     n, m = len(lp.c), len(lp.b)
     return (
         len(cert.x) == n and len(cert.y) == m
@@ -592,6 +696,10 @@ def farkas_ray(lp: LP) -> list[Fraction]:
 
 
 def check_farkas_ineq(lp: LP, y: list[Fraction]) -> bool:
+    """Exact mirror of Lean `checkFarkasIneq`. Malformed records or entries raise
+    `ValueError`; a well-typed ray of the wrong length returns `False`."""
+    _check_lp(lp)
+    y = _lp_vec(y, "y")
     n = len(lp.c)
     return (
         len(y) == len(lp.b) and all(v >= 0 for v in y)
