@@ -25,7 +25,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .lake/build
-          key: ${{ runner.os }}-lake-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'RobustFormulation/**/*.lean') }}
+          key: ${{ runner.os }}-lake-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'RobustFormulation.lean', 'RobustFormulation/**/*.lean') }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -35,43 +35,20 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip numpy scipy
 
-      - name: Build Lean 4 library and check for banned constructs
-        run: |
-          lake build
-          # Skip line comments (`-- ...`) so documentation like "zero `sorry`s" is not flagged.
-          if grep -rnE '\b(sorry|admit|native_decide|ofReduceBool)\b' RobustFormulation/*.lean RobustFormulation.lean \
-               | grep -vE '^[^:]+:[0-9]+:[[:space:]]*--'; then
-            echo "Banned construct found in Lean sources"
-            exit 1
-          fi
+      - name: Build Lean 4 library
+        run: lake build
 
-      - name: Run AxiomAudit
-        run: |
-          out=$(lake env lean RobustFormulation/AxiomAudit.lean)
-          count=$(printf '%s\n' "$out" | grep -cE 'depends on axioms:|does not depend on any axioms')
-          echo "Audited theorem count: $count"
-          if [ "$count" -ne 1246 ]; then
-            echo "Expected 1246 audited theorems, got $count"
-            exit 1
-          fi
-          if printf '%s\n' "$out" | grep -qE 'sorryAx|ofReduceBool|trustCompiler|native_decide'; then
-            echo "Non-standard or forbidden axiom detected"
-            exit 1
-          fi
+      - name: Check for banned constructs (comment- and string-aware Lean lexer)
+        run: python scripts/ci_audit.py scan
 
-      - name: Run Historical Attack Replays
-        run: |
-          lake env lean audits/phase-5/Phase5Attack.lean
-          if lake env lean audits/phase-6/Phase6Attack.lean > /tmp/p6.out 2>&1; then
-            echo "Expected Phase6Attack to fail on remediated invariants"
-            exit 1
-          fi
-          p6_errs=$(grep -c '^audits/phase-6/Phase6Attack.lean:' /tmp/p6.out || true)
-          echo "Phase6Attack expected errors: $p6_errs"
-          [ "$p6_errs" -eq 7 ]
-          lake env lean audits/phase-7/Phase7Attack.lean
-          lake env lean audits/phase-8/Phase8Attack.lean
-          lake env lean audits/phase-8-1/Phase8_1Attack.lean
+      - name: Lean environment axiom audit and AxiomAudit set equality
+        run: python scripts/ci_audit.py axioms
+
+      - name: Replay every historical attack against its manifest
+        run: python scripts/ci_audit.py attacks
+
+      - name: Test the CI audit scripts
+        run: python -m unittest python/test_ci_audit.py
 
       - name: Run Python tests & 7-file byte-identity verification
         run: python -m unittest python/test_solve_and_emit.py

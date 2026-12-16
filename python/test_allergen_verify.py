@@ -67,10 +67,15 @@ class Isolation(unittest.TestCase):
         self.assertTrue(mods <= stdlib, mods - stdlib)
 
     def test_ci_runs_this_suite_and_keeps_comment_skip(self):
+        """WR-10/WR-11: CI runs the lexer-aware scan (comments and strings skipped), the Lean
+        environment axiom audit with set equality, and the attack manifest; no fixed count."""
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("python -m unittest python/test_allergen_verify.py", ci)
-        self.assertIn("grep -vE '^[^:]+:[0-9]+:[[:space:]]*--'", ci)
-        self.assertIn('"$count" -ne 1246', ci)
+        for step in ("python scripts/ci_audit.py scan", "python scripts/ci_audit.py axioms",
+                     "python scripts/ci_audit.py attacks", "python -m unittest python/test_ci_audit.py"):
+            self.assertIn(step, ci)
+        self.assertNotIn("-ne 1246", ci)
+        self.assertNotRegex(ci, r'"\$count" -ne \d+')
 
 
 class Hardening(unittest.TestCase):

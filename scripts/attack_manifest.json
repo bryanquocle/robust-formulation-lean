@@ -1,0 +1,14 @@
+{
+  "description": "Expected outcome of every historical attack file (WR-11). An attack that a remediation blocks fails at exactly the listed lines; the attack files themselves are never edited.",
+  "attacks": [
+    {"path": "audits/phase-2/Phase2Attack.lean", "exit": 1, "error_lines": [43, 44, 46]},
+    {"path": "audits/phase-4/Phase4Attack.lean", "exit": 1, "error_lines": [7, 8, 13]},
+    {"path": "audits/phase-5/Phase5Attack.lean", "exit": 0, "error_lines": []},
+    {"path": "audits/phase-6/Phase6Attack.lean", "exit": 1, "error_lines": [29, 36, 46, 58, 81, 114, 127]},
+    {"path": "audits/phase-7/Phase7Attack.lean", "exit": 0, "error_lines": []},
+    {"path": "audits/phase-8/Phase8Attack.lean", "exit": 0, "error_lines": []},
+    {"path": "audits/phase-8-1/Phase8_1Attack.lean", "exit": 0, "error_lines": []},
+    {"path": "audits/phase-9/Phase9Attack.lean", "exit": 1, "error_lines": [18, 26, 33, 43, 48, 53, 58, 70, 107]},
+    {"path": "audits/v0.9-whole-repo/WholeRepoAttack.lean", "exit": 1, "error_lines": [13, 54]}
+  ]
+}
