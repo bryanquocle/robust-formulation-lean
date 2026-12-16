@@ -1,15 +1,13 @@
 # State
 
-- **Phase**: **Phase 9 (`Option 9B — AllergenGraph`) Gate 3 R01 follow-up implemented on local `main` (unpushed); awaiting final Gemini closeout**
-- **Baseline / Remote**: `origin` = `https://github.com/bryanquocle/robust-formulation-lean` (public, Apache-2.0); `v0.8.1` (`ac1ff24`, Zenodo `10.5281/zenodo.25260307` / `25260308`); Phase 9 chain: freeze `40a4b7b` → impl `6ec640a` → audit `26ab178` → adjudication `438ef22` → remediation `74cfe1a` → R01 sign-off `d985d87` → R01 fix (this commit)
-- **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Python `C:\Users\bryan\anaconda3\python.exe` (Python `3.9.7`, SciPy `1.7.1`; `allergen_verify.py` stdlib-only)
-- **Bryan's policy sign-offs (Dec 16, 2026)**: P9-07 approved with wording changes; P9-05 `Line_B` rule approved (internal policy, Tier 2/3 only); P9-06 approved with the R01 fix.
-- **R01 fix**: `unresolvedSupplierCC` / `unresolvedPossibleExposure` (possible exposure minus effective direct) now scope the "may contain" requirements in `LabelConsistent` and `RunCompliant` (flat 7 conjuncts kept). Non-deadlock: `runCompliant_pal_witness`, `runCompliant_satisfiable`, `labelConsistent_satisfiable`, `checkRunCompliant_pal_witness` (canonical `palWitness`). `CrossContactSafe`, free-from, unknown, residue rules and `pal_does_not_excuse_cross_contact` unchanged.
-- **R2 wording**: B2 now cites 117.135(c)(2)(i)/(c)(3) only (no 343(a)/(w) attribution); B7 says "satisfies the modeled sanitation and cross-contact constraints"; `Line_B` = modeled schedule dedication, not validated physical segregation; three senses of PAL kept apart (voluntary FDA PAL, internal policy, hazard assessment / preventive controls; PAL alone is not proof of physical risk control).
-- **Verified**: `lake build` 68 jobs, 0 warnings; AxiomAudit `1246`, standard axioms only; Python `62/62` + `172/172`, 0 skips; `8/8` witnesses byte-identical (Phase9Witnesses `b0353c85`); oracle 4 + 100 catalogs; 0 imports; frozen diff empty.
-- **Attack replays**: P5/P7/P8/P8.1 exit 0; P6 exit 1 (7 expected); `Phase9Attack.lean` exit 1 at lines 18, 26, 33, 43, 48, 53, 58, 70, 107 (as expected).
-- **Release & CI Guardrails**: Keep CI `--` comment-skipping grep; CI count now `1246`. Bump `.zenodo.json`/`CITATION.cff` only when cutting `v0.9.0`. No push, tag or Zenodo without Bryan.
-- **Next 3 Actions**:
-  1. Gemini: final Gate 3 closeout audit of the R01 commit.
-  2. On PASS: close Phase 9.
-  3. Bryan: decide on `v0.9.0` release (README, CITATION, `.zenodo.json`, tag, Zenodo).
+- **Release Status**: **`v0.9.0` HOLD** pending whole-package Gate 3 remediation, Gemini verification, ChatGPT closure, and Bryan authorization (local `main`, unpushed)
+- **Production / Audit Chain**: Baseline `d420601` -> ChatGPT whole-repo audit `442d8b3` -> Gemini adjudication (pending commit)
+- **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Anaconda Python `3.9.7` / `SciPy 1.7.1`
+- **Verified Baseline (`442d8b3`)**: `lake build` 68 jobs (`0` warnings); `AxiomAudit` `1,246` theorems; Lean env ground-truth `2,149` `thmInfo` constants (`1,330` explicit public theorems, `84` missing from `AxiomAudit`, `0` nonstandard axioms anywhere); `WholeRepoAttack.lean` exit `0`; Python `172/172` + `62/62` (`0` skips); `8/8` canonical witnesses byte-identical; embedded replay exit `0`.
+- **Accepted Release Blockers (`4` + `1` ext)**: `WR-01` (Phase 9 transitive rework+line cycle), `WR-02` (Python LP mirror float/ragged-matrix/untyped inputs), `WR-05` + `WR-G01` (Phases 1–6 template expansion & provenance), `WR-07` + `WR-G02` (custom-emitted `Frozen*` evaluator binding).
+- **Pre-`v0.9.0` Required (`8` + `1` ext)**: `WR-03`+`WR-G03`, `WR-04`, `WR-06`, `WR-08`, `WR-10`, `WR-11`, `WR-12`, `WR-13`. Zero frozen Phase 1–8.1 Lean modules reopened.
+- **Pending Bryan Decisions**: (1) `WR-09` disallow `declaredLabel` ∩ `palDeclared` overlap (rec: yes) + forbid extra unmodeled direct claims in `declaredLabel` (rec: exact `effectiveDirect`); (2) `WR-07`/`WR-G02` custom Tier 3 Option A (`canonical*` + `Custom*`, rec) vs Option B (omit `Frozen*` on custom CSVs).
+- **Next Actions**:
+  1. Bryan: decide `WR-09` and `WR-07`/`WR-G02` options.
+  2. Claude Code: execute Groups A–E per `audits/v0.9-whole-repo/WholeRepo-Claude-Remediation-Handoff.md`.
+  3. Gemini verify + ChatGPT closure audit -> Bryan authorizes `v0.9.0` release.
