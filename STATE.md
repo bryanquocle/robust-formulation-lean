@@ -1,9 +1,9 @@
 # Repository State — `robust-formulation-lean`
 
-- **Branch / Remote:** `main` (local only, unpushed ahead of `origin/main`)
+- **Branch / Remote:** `main`, pushed to `origin/main` at Step 6C
 - **Verified Production Commit:** `9ea9d164670f69f374ab9bc416ed9c52434ea430` (`9ea9d16`, Group E closeout)
 - **Prior Released Baseline:** `v0.8.1` (`ac1ff24` + docs `52104de`, Zenodo concept `10.5281/zenodo.25260307`, `v0.8.1` DOI `10.5281/zenodo.25260308`)
-- **Release Governance Status:** **`v0.9.0 — STEP 6A PREPARED, AWAITING STEP 6B INSPECTION`** (Steps `6C–6E` push/tag/GitHub Release/Zenodo **NOT** authorized)
+- **Release Governance Status:** **`v0.9.0 — STEP 6C: TAGGING AND PUBLISHING`** (Step 6B inspection of `49f16f5` PASSED; Steps `6C–6E` authorized; release date `2026-12-16`)
 
 ## Audit Chain (`d420601` → `9ea9d16`)
 - `d420601` (Phase 9 R01 prod) → `442d8b3` (ChatGPT whole-package audit) → `b2f010d` (Gemini adjudication) → `ba450fe`, `619029b`, `cf5c724`, `eac4389`, `8dec6a2`, `1d87cbd`, `9ea9d16` (`WR-01`–`WR-13` + `WR-G01`–`WR-G03` + Bryan Decisions 1–2).
@@ -19,11 +19,12 @@
 - Benchmarks: `58` Phases 1–8.1 continuous + `7` Phase 9 discrete families (`B1–B7`), reported separately.
 - Witnesses & Data: `8/8` byte-identical (`7/7` unchanged since `v0.8.1`; `Phase9Witnesses.lean` `7be800c5...`), `6` CSVs.
 
-## Step 6A (local commit on `main`)
+## Step 6A (`49f16f5`) and Step 6C pre-tag polish
 - Updated `CITATION.cff`, `.zenodo.json`, `lakefile.toml` (`0.9.0`), `README.md`, `REPRODUCIBILITY.md` (6 CSV + 8 witness LF SHA-256), new `CHANGELOG.md`, this file, and appended to `DECISIONS.md`.
 - No Lean, Python, script, data, `SPEC.md`, `AGENTS.md`, `CLAUDE.md`, `LICENSE`, `lean-toolchain`, CI or `audits/` file changed.
-- **Placeholders for 6B:** `date-released` / `publication_date` = `2026-12-16`, to align with the actual tag date at Step 6C/6E. No `v0.9.0` version DOI exists yet; it is back-filled at Step 6E.
+- **Release date:** `2026-12-16` in `CHANGELOG.md`, `CITATION.cff` (`date-released`) and `.zenodo.json` (`publication_date`). The `v0.9.0` version DOI is back-filled at Step 6E.
 
 ## Next Gate
-- **Step 6B:** Bryan (with Gemini/ChatGPT) inspects the Step 6A commit.
-- **Then, only if authorized:** `6C` push + tag `v0.9.0`; `6D` GitHub Release + manual Zenodo New Version on concept `25260307`; `6E` version-DOI back-fill.
+- **6C:** Push `main`, annotated tag `v0.9.0` on the pre-tag commit, CI green on both.
+- **6D:** GitHub Release `v0.9.0`; Zenodo New Version on concept `25260307` (never edit `v0.8.1` record `25260308`).
+- **6E:** Back-fill the `v0.9.0` version DOI in README, CHANGELOG, STATE and DECISIONS; `CITATION.cff` `doi` stays the concept DOI.

@@ -2,7 +2,7 @@
 
 All notable changes to `robust-formulation-lean` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.9.0] — prepared in Step 6A; release tag and date to be set at Step 6C
+## [0.9.0] — 2026-12-16
 
 Verified production commit `9ea9d16`. Concept DOI [10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307); the `v0.9.0` version DOI will be added after its Zenodo deposit.
 
