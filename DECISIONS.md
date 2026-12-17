@@ -248,3 +248,11 @@
 - **Checksums:** `REPRODUCIBILITY.md` lists LF Git-blob SHA-256 for all 6 CSVs and 8 witnesses, re-computed from `git show 9ea9d16:<path>`; all 14 match the release handoff §7.
 - **Guardrails:** README, CHANGELOG and `.zenodo.json` state that verdicts are modeled constraint satisfaction, not regulatory compliance, approval or certification; keep FDA voluntary PAL, house PAL policy and `117.135` preventive controls distinct; describe `Line_B` as schedule dedication and below-LOD as modeled sanitation; and say Python is tested, not Lean-verified.
 - **Stop:** No push, tag, GitHub Release, Zenodo upload or DOI reservation. Awaiting Step 6B.
+
+## 2026-12-16 — `v0.9.0` published (Steps 6C–6E, Claude Code)
+
+- **Step 6B:** Inspection of `49f16f5` PASSED; Steps 6C–6E authorized.
+- **6C:** Pre-tag commit `07ff998` (CHANGELOG release date `2026-12-16`, matching `CITATION.cff` `date-released` and `.zenodo.json` `publication_date`; STATE update). Pushed `main`; CI run `49955178323` green. Annotated tag `v0.9.0` (tag object `7b856378a54795a0ccf395de3b193c54d075ab43`) on `07ff998633f1885b42a8002d94397e5649b511d9`; tag CI run `49955940611` green.
+- **6D:** GitHub Release https://github.com/bryanquocle/robust-formulation-lean/releases/tag/v0.9.0 (published `2026-12-17T02:07:29Z` UTC). Zenodo New Version of concept record `25260307` via API (`newversion` on `25260308`, inherited `v0.8.1` zip removed, `git archive` zip of tag `v0.9.0` uploaded, MD5 `d0893ac3c4f815fe06608d4ea931db43` matched, metadata from `.zenodo.json` at the tag plus the AI-tools acknowledgments note). Published record https://zenodo.org/records/25312254.
+- **DOIs:** Concept `10.5281/zenodo.25260307` (all versions); `v0.9.0` version `10.5281/zenodo.25312254`; `v0.8.1` version `10.5281/zenodo.25260308` (unchanged, still `version 0.8.1`).
+- **6E:** Version DOI back-filled in README (Citation), CHANGELOG (`[0.9.0]`), STATE; this entry. `CITATION.cff` `doi` stays the concept DOI. Tag `v0.9.0` not moved; no code, data, SPEC or audits file changed.

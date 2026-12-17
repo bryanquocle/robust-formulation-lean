@@ -4,7 +4,7 @@ All notable changes to `robust-formulation-lean` are recorded here. The format f
 
 ## [0.9.0] — 2026-12-16
 
-Verified production commit `9ea9d16`. Concept DOI [10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307); the `v0.9.0` version DOI will be added after its Zenodo deposit.
+Verified production commit `9ea9d16`. DOI [10.5281/zenodo.25312254](https://doi.org/10.5281/zenodo.25312254) (concept [10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307)). Tag `v0.9.0` on `07ff998`.
 
 ### Baseline
 - Builds on `v0.8.1` (`ac1ff24`, docs `52104de`, governance record `26cb180`). All earlier checks still pass: no regressions in build, axiom audit, attack replays, or Python tests.

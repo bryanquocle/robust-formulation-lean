@@ -138,7 +138,7 @@ See [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md) for Windows PowerShell commands, 
 ## Citation & License
 
 - **License:** [Apache-2.0](LICENSE) (`Copyright 2026 Bryan Quoc Le, Mendocino Food Consulting LLC`).
-- **Citation:** Le, B. Q. (2026). *robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4*. Zenodo. [doi:10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307) (concept DOI, all versions; v0.8.1 is [10.5281/zenodo.25260308](https://doi.org/10.5281/zenodo.25260308); the v0.9.0 version DOI will be added after its Zenodo deposit). See also [`CITATION.cff`](CITATION.cff) and [`CHANGELOG.md`](CHANGELOG.md).
+- **Citation:** Le, B. Q. (2026). *robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4*. Zenodo. [doi:10.5281/zenodo.25260307](https://doi.org/10.5281/zenodo.25260307) (concept DOI, all versions; v0.9.0 is [10.5281/zenodo.25312254](https://doi.org/10.5281/zenodo.25312254); v0.8.1 is [10.5281/zenodo.25260308](https://doi.org/10.5281/zenodo.25260308)). See also [`CITATION.cff`](CITATION.cff) and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Acknowledgments
 
