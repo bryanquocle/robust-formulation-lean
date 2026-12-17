@@ -1,29 +1,24 @@
-# State
+# Repository State — `robust-formulation-lean`
 
-- **Release Status**: **`v0.9.0` HOLD** pending Gemini verification of the whole-package Gate 3 remediation, ChatGPT closure audit, and Bryan's authorization (local `main`, unpushed, untagged).
-- **Production / Audit Chain**: `d420601` -> ChatGPT whole-repo audit `442d8b3` -> Gemini adjudication `b2f010d` -> Claude Code remediation (Groups A-E, this branch).
-- **Toolchain**: `leanprover/lean4:v4.36.0` (core only, zero Mathlib); Anaconda Python `3.9.7` / `SciPy 1.7.1`.
-- **Bryan decisions applied**: (1) `WR-09`: "Contains" and "may contain" are disjoint, and "Contains" lists only effective direct allergens (set-equal on every compliant run). (2) `WR-07`/`WR-G02`: Option A (custom CSVs emit `canonical*` constants for `Frozen*` evaluators plus `Custom*` evaluators on the caller's rows).
+- **Branch / Remote:** `main` (local only, unpushed ahead of `origin/main`)
+- **Verified Production Commit:** `9ea9d164670f69f374ab9bc416ed9c52434ea430` (`9ea9d16`, Group E closeout)
+- **Prior Released Baseline:** `v0.8.1` (`ac1ff24` + docs `52104de`, Zenodo concept `10.5281/zenodo.25260307`, `v0.8.1` DOI `10.5281/zenodo.25260308`)
+- **Release Governance Status:** **`v0.9.0 — RELEASE PREPARATION AUTHORIZED`** (`Step 5` completed; Steps `6C–6E` push/tag/GitHub/Zenodo **NOT** authorized)
 
-## Remediation (on `b2f010d`)
+## Audit Chain (`d420601` → `9ea9d16`)
+- `d420601` (Phase 9 R01 prod) → `442d8b3` (ChatGPT whole-package audit) → `b2f010d` (Gemini adjudication) → `ba450fe`, `619029b`, `cf5c724`, `eac4389`, `8dec6a2`, `1d87cbd`, `9ea9d16` (`WR-01`–`WR-13` + `WR-G01`–`WR-G03` + Bryan Decisions 1–2).
+- **ChatGPT Step 4 Verdict on `9ea9d16`:** **`CLOSE — READY FOR BRYAN v0.9.0 AUTHORIZATION`**.
+- **Reconciled Notes (`DECISIONS.md`):** Note A (`Phase2Regressions`/`Phase3Regressions` imports in `axiom_audit.lean`) `CLOSED — NONBLOCKING`; Note B (`84` backlog breakdown corrected to `14+8+6+12+10+17+17+0 = 84`, `1,246+84+19 = 1,349`); `WR-04` per-path `os.replace` non-transactional on multi-file OS crash documented.
 
-- **Group A**: `WR-01` `checkCombinedAcyclic` (Kahn ranks over same-line order + rework edges) wired into `checkScheduleInputsValid`, with `checkCombinedAcyclic_sound : CombinedCausalOrder runs` and no-cycle corollaries; Python mirror. `WR-02` exact LP shapes and strict exact rationals.
-- **Group B**: `WR-05`+`G01` single-pass templates and honest CSV provenance; `WR-06` doc-comment sanitizer; `WR-07`+`G02` Option A in Phases 6-9; `WR-04` atomic multi-output CLI (validate, render all, then write).
-- **Group C**: `WR-03`+`G03` shared `_seq` across Phase 5-7 entry points; `WR-13` 8 module constants frozen.
-- **Group D**: `WR-08` greedy planner labels unresolved possible exposure; `WR-09` per Decision 1; `WR-12` B7 wording; SPEC §13 note.
-- **Group E**: `WR-10` AxiomAudit complete + Lean environment audit (`scripts/axiom_audit.lean`); `WR-11` lexer-aware banned-construct scan and 9-file attack manifest (`scripts/ci_audit.py`, `scripts/attack_manifest.json`); CI uses all three.
+## Verified Metrics on `9ea9d16`
+- `lake build`: `68` jobs, `0` warnings, `0` `sorry`; `AllergenGraph.lean` has `0` imports.
+- `scripts/ci_audit.py scan`: `33` Lean files, `0` banned constructs.
+- `scripts/ci_audit.py axioms`: `3,792` compiled `thmInfo` constants under `RobustFormulation.*`, `1,349/1,349` explicit public theorems audited, `0` `axiom` declarations, `{propext, Classical.choice, Quot.sound}` only.
+- `scripts/ci_audit.py attacks`: `9/9` attack files match `scripts/attack_manifest.json`.
+- Python `unittest`: `291/291` passing (`197` + `79` + `15`, `0` skips, SciPy `1.7.1`).
+- Witnesses & Data: `8/8` witnesses byte-identical (`7/7` Phases 1–8.1 unchanged; `Phase9Witnesses.lean` LF SHA-256 `7be800c5...`), `6` synthetic CSVs in `data/`.
 
-## Verified (this branch)
-
-- `lake build` 68 jobs, 0 warnings; `AllergenGraph.lean` 0 imports.
-- Lean environment: 3,792 compiled theorems under `RobustFormulation.*`, 0 custom axioms, 0 nonstandard dependencies; 1,349 explicit public theorems = 1,349 unique `AxiomAudit.lean` targets (0 missing, 0 stale, 0 duplicates).
-- Python: `test_solve_and_emit` 197/197, `test_allergen_verify` 79/79, `test_ci_audit` 15/15 (0 skips).
-- Attacks: 9/9 match the manifest; `WholeRepoAttack.lean` now fails at lines 13 (`WR-01`) and 54 (`WR-09`) only.
-- Witnesses: 7/7 Phase 1-8.1 byte-identical; `Phase9Witnesses.lean` changed only by the `WR-12` docstring (SHA-256 `b0353c85…` -> `7be800c5…`).
-- Frozen files (Phase 1-8.1 modules, `data/`, `audits/`, README, AGENTS, CLAUDE, REPRODUCIBILITY, CITATION, `.zenodo.json`): no diff from `b2f010d`.
-
-## Next Actions
-
-1. Gemini: verify the remediation (`audits/v0.9-whole-repo/` handoff closeout in Claude's message to Bryan).
-2. ChatGPT: closure audit.
-3. Bryan: authorize the `v0.9.0` release (push, tag, Zenodo).
+## Governance Artifacts & Next Gate
+- **Closure Record:** `audits/v0.9-whole-repo/WholeRepo-Closure-and-Authorization.md`
+- **Release Handoff:** `audits/v0.9-whole-repo/v0.9.0-Claude-Release-Handoff.md`
+- **Next Gate (`Step 6A`):** Claude prepares metadata (`CITATION.cff`, `.zenodo.json`, `lakefile.toml`), docs (`README.md`, `REPRODUCIBILITY.md`, new `CHANGELOG.md`), `STATE.md`, `DECISIONS.md` locally and stops for `Step 6B` inspection before any push, tag, GitHub Release, or manual Zenodo New Version upload on `25260307`.
