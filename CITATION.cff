@@ -1,8 +1,9 @@
 cff-version: 1.2.0
 message: "If you use this software, formal proofs, or benchmark suite, please cite it using the metadata below."
 title: "robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4"
-version: "0.8.1"
-date-released: "2026-12-15"
+version: "0.9.0"
+date-released: "2026-12-16"
+doi: "10.5281/zenodo.25260307"
 license: "Apache-2.0"
 repository-code: "https://github.com/bryanquocle/robust-formulation-lean"
 authors:
@@ -20,14 +21,26 @@ keywords:
   - "USDA FSIS"
   - "FDA"
   - "agricultural biosecurity"
+  - "food allergen cross-contact"
+  - "allergen labeling"
+  - "FASTER Act sesame"
+  - "rework genealogy"
+  - "production line scheduling"
+  - "Dilworth antichain"
 abstract: >-
-  A core Lean 4 (v4.36.0, zero Mathlib) verification library and exact rational
-  HiGHS-to-Lean certificate emitter for robust food formulation under supplier
-  Certificate of Analysis (COA) uncertainty, depot weighing tolerances,
-  universal dietary fiber energy bounds, and portion-size heterogeneity. Built
-  on a single 291-line category-independent signed-Lagrangian engine (SlabCore.lean),
-  the suite proves 1,059 audited theorems (standard axioms only) and certifies 58
-  exact benchmarks across four domains: USDA FSIS cooked sausage (9 CFR 319.180),
-  FDA Grade A dairy standardization (21 CFR 131.110), FDA CPG nutrition labeling
-  and rounding tolerances (21 CFR 101.9/101.12/101.54), and Sphere 2018
-  humanitarian biosecurity rations with mycotoxin defense.
+  A core Lean 4 (v4.36.0, zero Mathlib) verification library with exact rational
+  certificate emitters for robust food formulation and allergen-aware production
+  scheduling. Version 0.9.0 covers five modeled domains on two independent Lean 4
+  kernels. The 291-line signed-Lagrangian kernel (SlabCore.lean) underlies four
+  numerical domains: USDA FSIS cooked sausage (9 CFR 319.180), FDA Grade A dairy
+  standardization (21 CFR 131.110), FDA CPG nutrition labeling and rounding
+  tolerances (21 CFR 101.9/101.12/101.54), and Sphere 2018 humanitarian
+  biosecurity rations, with 58 exact LP and guardband benchmarks. A zero-import
+  discrete kernel (AllergenGraph.lean) models major-allergen labeling
+  (21 U.S.C. 343(w), including FASTER Act sesame), transitive rework genealogy,
+  equipment cross-contact state and changeover washes, with 7 allergen scheduling
+  benchmark families (B1-B7). The library has 1,349 explicit public theorems, all
+  audited (3,792 compiled theorem constants, standard axioms only), 291 Python
+  tests and 8 deterministically generated witness modules. Verdicts are modeled
+  constraint satisfaction under stated assumptions, not regulatory compliance
+  determinations.

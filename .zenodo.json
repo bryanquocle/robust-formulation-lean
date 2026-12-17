@@ -1,8 +1,8 @@
 {
   "title": "robust-formulation-lean: Formally Verified Robust Food Formulation in Lean 4",
   "upload_type": "software",
-  "version": "0.8.1",
-  "publication_date": "2026-12-15",
+  "version": "0.9.0",
+  "publication_date": "2026-12-16",
   "license": "Apache-2.0",
   "access_right": "open",
   "creators": [
@@ -11,7 +11,7 @@
       "affiliation": "Mendocino Food Consulting LLC"
     }
   ],
-  "description": "Core Lean 4 (v4.36.0, zero Mathlib) formal verification library and exact rational LP/Farkas certificate emitter for robust food formulation across USDA meat (9 CFR 319.180), FDA dairy standardization (21 CFR 131.110), FDA CPG nutrition labeling (21 CFR 101.9/101.12/101.54), and Sphere 2018 humanitarian biosecurity rations with operational guardbands, universal fiber-energy bounds ([0, 2000] kcal/kg), and individual portion heterogeneity. Powered by an untouched 291-line signed-Lagrangian kernel (SlabCore.lean), v0.8.1 encompasses 1,059 audited theorems (standard axioms only), 58 exact epsilon=0 benchmarks, 172 Python tests, and 7 byte-identical witness modules over synthetic COA benchmark datasets under explicit trusted-computing-base boundaries.",
+  "description": "Core Lean 4 (v4.36.0, zero Mathlib) formal verification library with exact rational certificate emitters for robust food formulation and allergen-aware production scheduling. v0.9.0 covers five modeled domains on two independent Lean 4 kernels. The untouched 291-line signed-Lagrangian kernel (SlabCore.lean) underlies four numerical domains: USDA meat (9 CFR 319.180), FDA dairy standardization (21 CFR 131.110), FDA CPG nutrition labeling (21 CFR 101.9/101.12/101.54), and Sphere 2018 humanitarian biosecurity rations with operational guardbands, universal fiber-energy bounds ([0, 2000] kcal/kg) and individual portion heterogeneity, certified by 58 exact epsilon=0 LP and guardband benchmarks. A zero-import discrete kernel (AllergenGraph.lean) models major-allergen declaration (21 U.S.C. 343(w), FASTER Act sesame, the 12 FDA Edition 5 tree nuts), fail-closed unknown lots, transitive rework genealogy with combined line-order acyclicity, separate confirmed, possible and below-LOD equipment residue states, exact 'Contains' and disjoint 'May contain' labeling, and a Dilworth antichain lower bound on changeover washes, with 7 discrete allergen scheduling benchmark families (B1-B7). The release has 1,349 explicit public theorems, all audited (3,792 compiled theorem constants under RobustFormulation.*, standard axioms only), 291 Python tests, 9 historical attack replay checks, and 8 deterministic byte-identical witness modules over synthetic benchmark datasets. Verdicts are modeled constraint satisfaction under stated assumptions inside explicit trusted-computing-base boundaries: they are not FDA or USDA regulatory compliance determinations, approvals or certifications, and they do not establish physical plant safety or validated segregation. The Python solvers and emitters are tested, not formally verified. Built with three AI models credited as tools, not authors: Gemini (Google DeepMind) as architect, ChatGPT (OpenAI) as adversarial auditor, and Claude (Anthropic) as implementer; Bryan Quoc Le directed the work and is responsible for its contents.",
   "keywords": [
     "Lean 4",
     "formal verification",
@@ -22,6 +22,12 @@
     "certificate checking",
     "USDA FSIS",
     "FDA",
-    "agricultural biosecurity"
+    "agricultural biosecurity",
+    "food allergen cross-contact",
+    "allergen labeling",
+    "FASTER Act sesame",
+    "rework genealogy",
+    "production line scheduling",
+    "Dilworth antichain"
   ]
 }
